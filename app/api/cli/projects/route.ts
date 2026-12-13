@@ -4,6 +4,7 @@ import { Redis } from "@upstash/redis";
 import { requireCliUser, isAuthError } from "@/lib/cli-auth";
 import { connectDB, Project, generateApiKey } from "@/lib/db";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { isValidLocale, canonicalLocale } from "@/lib/locale";
 
 const FREE_PROJECT_LIMIT = 3;
 const PRO_PROJECT_LIMIT = 10;
@@ -63,7 +64,6 @@ export async function POST(req: Request) {
   };
 
   // Input validation
-  const LOCALE_RE = /^[a-z]{2}(-[A-Z]{2})?$/;
   const VALID_FORMATS = ["next-intl", "i18next"];
 
   if (!name || typeof name !== "string" || name.trim().length === 0) {
@@ -78,7 +78,7 @@ export async function POST(req: Request) {
       { status: 400 },
     );
   }
-  if (sourceLocale && !LOCALE_RE.test(sourceLocale)) {
+  if (sourceLocale && !isValidLocale(sourceLocale)) {
     return NextResponse.json(
       { error: "Invalid sourceLocale format" },
       { status: 400 },
@@ -92,7 +92,7 @@ export async function POST(req: Request) {
       );
     }
     for (const loc of targetLocales) {
-      if (typeof loc !== "string" || !LOCALE_RE.test(loc)) {
+      if (!isValidLocale(loc)) {
         return NextResponse.json(
           { error: `Invalid locale in targetLocales: ${loc}` },
           { status: 400 },
@@ -135,8 +135,8 @@ export async function POST(req: Request) {
       name: name.trim(),
       apiKeyHash: hash,
       apiKeyPrefix: prefix,
-      sourceLocale: sourceLocale || "en",
-      targetLocales: targetLocales || [],
+      sourceLocale: sourceLocale ? canonicalLocale(sourceLocale) : "en",
+      targetLocales: [...new Set((targetLocales || []).map(canonicalLocale))],
       outputFormat: outputFormat || "next-intl",
     });
 
@@ -160,7 +160,7 @@ export async function POST(req: Request) {
       error.message.includes("duplicate key")
     ) {
       return NextResponse.json(
-        { error: "A project with this name already exists" },
+        { error: "A project with this name already exists", code: "project_name_taken" },
         { status: 409 },
       );
     }

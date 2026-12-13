@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { connectDB, Project, User, UsageLog, CliToken, hashToken, TranslationCache, cacheHash, hashApiKey } from "@/lib/db";
 import { translateLimiter, checkRateLimit } from "@/lib/rate-limit";
 import { getAvailableKey, markRateLimited, hasKeys } from "@/lib/ai/key-pool";
+import { buildTranslationPrompt, type PromptContext } from "@/lib/ai/prompt";
+import { isValidLocale } from "@/lib/locale";
 
 const TIER_LIMITS: Record<string, number> = {
   free: 0,
@@ -9,12 +11,23 @@ const TIER_LIMITS: Record<string, number> = {
   team: 50000,
 };
 
-const LOCALE_RE = /^[a-z]{2}(-[A-Z]{2})?$/;
 const MAX_STRINGS = 100;
 const MAX_KEY_LENGTH = 500;
 const MAX_ORIGINAL_LENGTH = 5000;
 const MAX_CONTEXT_LENGTH = 1000;
 const FETCH_TIMEOUT_MS = 30_000;
+const MAX_GLOSSARY_ENTRIES = 500;
+const MAX_DNT_ENTRIES = 500;
+const MAX_TERM_LENGTH = 200;
+
+/**
+ * An error the CLI can act on without matching message text: `code` says WHICH
+ * credential failed — a bad project API key must not log the user out of the
+ * CLI the way an expired session does (CLI audit C3-7).
+ */
+function fail(status: number, code: string, error: string, headers?: Record<string, string>) {
+  return NextResponse.json({ error, code }, { status, headers });
+}
 
 interface TranslationString {
   key: string;
@@ -27,7 +40,14 @@ interface TranslateRequestBody {
   strings: TranslationString[];
   sourceLocale: string;
   targetLocale: string;
+  /** Translation controls the CLI forwards from transia.config.json (optional). */
+  glossary?: Record<string, string>;
+  doNotTranslate?: string[];
+  formality?: "formal" | "informal" | "neutral";
+  format?: "next-intl" | "i18next";
 }
+
+type Controls = Pick<PromptContext, "glossary" | "doNotTranslate" | "formality" | "format">;
 
 // Strip control characters to mitigate prompt injection
 function sanitizeText(text: string): string {
@@ -49,17 +69,56 @@ function validateAIResponse(translations: Record<string, unknown>): Record<strin
   return validated;
 }
 
+/**
+ * A stable fingerprint of the controls that change a translation; "" when none
+ * apply (next-intl is the historical default, so it adds nothing).
+ */
+function controlsFingerprint(c: Controls): string {
+  const parts: Record<string, unknown> = {};
+  const g = Object.entries(c.glossary ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  if (g.length > 0) parts.g = g;
+  const d = [...(c.doNotTranslate ?? [])].sort();
+  if (d.length > 0) parts.d = d;
+  if (c.formality) parts.f = c.formality;
+  if (c.format === "i18next") parts.m = "i18next";
+  return Object.keys(parts).length > 0 ? JSON.stringify(parts) : "";
+}
+
 function validateBody(
   body: TranslateRequestBody
 ): string | null {
   if (!body.apiKey || typeof body.apiKey !== "string") {
     return "Missing or invalid apiKey";
   }
-  if (!body.sourceLocale || !LOCALE_RE.test(body.sourceLocale)) {
-    return `Invalid sourceLocale: must match ${LOCALE_RE}`;
+  if (!isValidLocale(body.sourceLocale)) {
+    return "Invalid sourceLocale: must be a BCP-47 tag (e.g. en, pt-BR, zh-Hans)";
   }
-  if (!body.targetLocale || !LOCALE_RE.test(body.targetLocale)) {
-    return `Invalid targetLocale: must match ${LOCALE_RE}`;
+  if (!isValidLocale(body.targetLocale)) {
+    return "Invalid targetLocale: must be a BCP-47 tag (e.g. es, es-419, zh-Hant-TW)";
+  }
+  if (body.glossary !== undefined && body.glossary !== null) {
+    const g = body.glossary as unknown;
+    if (typeof g !== "object" || Array.isArray(g)) return "glossary must be an object of term → translation";
+    const entries = Object.entries(g as Record<string, unknown>);
+    if (entries.length > MAX_GLOSSARY_ENTRIES) return `glossary exceeds ${MAX_GLOSSARY_ENTRIES} entries`;
+    for (const [from, to] of entries) {
+      if (typeof to !== "string" || from.length > MAX_TERM_LENGTH || to.length > MAX_TERM_LENGTH) {
+        return `glossary entries must be strings of at most ${MAX_TERM_LENGTH} chars`;
+      }
+    }
+  }
+  if (body.doNotTranslate !== undefined && body.doNotTranslate !== null) {
+    const d = body.doNotTranslate as unknown;
+    if (!Array.isArray(d) || d.length > MAX_DNT_ENTRIES) return `doNotTranslate must be an array of at most ${MAX_DNT_ENTRIES} terms`;
+    if (d.some((t) => typeof t !== "string" || t.length > MAX_TERM_LENGTH)) {
+      return `doNotTranslate terms must be strings of at most ${MAX_TERM_LENGTH} chars`;
+    }
+  }
+  if (body.formality !== undefined && body.formality !== null && !["formal", "informal", "neutral"].includes(body.formality)) {
+    return "formality must be one of: formal, informal, neutral";
+  }
+  if (body.format !== undefined && body.format !== null && !["next-intl", "i18next"].includes(body.format)) {
+    return "format must be one of: next-intl, i18next";
   }
   if (!Array.isArray(body.strings) || body.strings.length === 0) {
     return "strings must be a non-empty array";
@@ -89,10 +148,7 @@ export async function POST(req: Request) {
     // C3: Verify Bearer token authentication
     const authHeader = req.headers.get("Authorization");
     if (!authHeader?.startsWith("Bearer trn_cli_")) {
-      return NextResponse.json(
-        { error: "Missing or invalid Authorization header. Use Bearer trn_cli_* token." },
-        { status: 401 }
-      );
+      return fail(401, "auth_header_missing", "Missing or invalid Authorization header. Use Bearer trn_cli_* token.");
     }
     const bearerToken = authHeader.slice(7); // Remove "Bearer "
 
@@ -101,17 +157,20 @@ export async function POST(req: Request) {
     // C2: Input validation
     const validationError = validateBody(body);
     if (validationError) {
-      return NextResponse.json({ error: validationError }, { status: 400 });
+      return fail(400, "invalid_request", validationError);
     }
 
     const { apiKey, strings, sourceLocale, targetLocale } = body;
+    const controls: Controls = {
+      glossary: body.glossary ? Object.fromEntries(Object.entries(body.glossary).map(([k, v]) => [sanitizeText(k), sanitizeText(v)])) : undefined,
+      doNotTranslate: body.doNotTranslate?.map(sanitizeText),
+      formality: body.formality ?? undefined,
+      format: body.format ?? undefined,
+    };
 
     // Reject public keys — only private keys (trn_live_*) are valid for translation
     if (apiKey.startsWith("trn_pub_")) {
-      return NextResponse.json(
-        { error: "Public keys (trn_pub_*) cannot be used for translations. Use your private API key (trn_live_*)." },
-        { status: 403 }
-      );
+      return fail(403, "public_key", "Public keys (trn_pub_*) cannot be used for translations. Use your private API key (trn_live_*).");
     }
 
     // Sanitize all user-supplied text fields to mitigate prompt injection
@@ -130,10 +189,7 @@ export async function POST(req: Request) {
       expiresAt: { $gt: new Date() },
     });
     if (!tokenDoc) {
-      return NextResponse.json(
-        { error: "Invalid or expired authentication token. Run 'transia login' to re-authenticate." },
-        { status: 401 }
-      );
+      return fail(401, "session_invalid", "Invalid or expired authentication token. Run 'transia login' to re-authenticate.");
     }
 
     // Rate limit by authenticated user
@@ -143,38 +199,23 @@ export async function POST(req: Request) {
     // Find project by API key hash
     const project = await Project.findOne({ apiKeyHash: hashApiKey(apiKey) });
     if (!project) {
-      return NextResponse.json(
-        { error: "Invalid API key" },
-        { status: 401 }
-      );
+      return fail(401, "project_key_invalid", "Invalid project API key (TRANSIA_PROJECT_API_KEY).");
     }
 
     // Verify the Bearer token owner matches the project owner
     if (tokenDoc.userId.toString() !== project.userId.toString()) {
-      return NextResponse.json(
-        { error: "Token does not have access to this project" },
-        { status: 403 }
-      );
+      return fail(403, "project_forbidden", "Token does not have access to this project");
     }
 
     // Find user and check tier
     const user = await User.findById(project.userId);
     if (!user) {
-      return NextResponse.json(
-        { error: "User not found" },
-        { status: 404 }
-      );
+      return fail(404, "user_missing", "User not found");
     }
 
     const monthlyLimit = TIER_LIMITS[user.tier] ?? 0;
     if (monthlyLimit === 0) {
-      return NextResponse.json(
-        {
-          error:
-            "Managed translations are not available on the free tier. Upgrade to Pro at https://transia.dev/pricing",
-        },
-        { status: 403 }
-      );
+      return fail(403, "plan_required", "Managed translations are not available on the free tier. Upgrade to Pro at https://transia.dev/pricing");
     }
 
     // Check monthly usage
@@ -192,22 +233,13 @@ export async function POST(req: Request) {
       { $group: { _id: null, total: { $sum: "$stringsTranslated" } } },
     ]);
 
-    const currentUsage = monthlyUsage[0]?.total ?? 0;
-    if (currentUsage + strings.length > monthlyLimit) {
-      return NextResponse.json(
-        {
-          error: `Monthly limit reached (${currentUsage}/${monthlyLimit} strings). Upgrade your plan for more.`,
-        },
-        { status: 429 }
-      );
-    }
-
     // Check translation cache for each string
     const translations: Record<string, string> = {};
     const uncachedStrings: TranslationString[] = [];
 
     const projectIdStr = project._id.toString();
-    const cacheHashes = strings.map((s) => cacheHash(s.original, sourceLocale, targetLocale, projectIdStr));
+    const variant = controlsFingerprint(controls);
+    const cacheHashes = strings.map((s) => cacheHash(s.original, sourceLocale, targetLocale, projectIdStr, variant));
     const cachedDocs = await TranslationCache.find({ hash: { $in: cacheHashes } }).lean();
     const cacheMap = new Map(cachedDocs.map((doc) => [doc.hash, doc.translated]));
 
@@ -218,6 +250,13 @@ export async function POST(req: Request) {
       } else {
         uncachedStrings.push(strings[i]);
       }
+    }
+
+    // Only strings that need the model count against the plan: cache hits are
+    // free, and usage is logged for strings actually returned.
+    const currentUsage = monthlyUsage[0]?.total ?? 0;
+    if (uncachedStrings.length > 0 && currentUsage + uncachedStrings.length > monthlyLimit) {
+      return fail(429, "monthly_limit", `Monthly limit reached (${currentUsage}/${monthlyLimit} strings). Upgrade your plan for more.`);
     }
 
     // Increment hit count for cached entries (best-effort, non-blocking)
@@ -233,7 +272,7 @@ export async function POST(req: Request) {
     if (uncachedStrings.length > 0) {
       const providerChain: Array<{
         name: "gemini" | "grok";
-        translate: (key: string, strs: TranslationString[], src: string, tgt: string) => Promise<Record<string, unknown>>;
+        translate: (key: string, strs: TranslationString[], src: string, tgt: string, controls: Controls) => Promise<Record<string, unknown>>;
       }> = [
         { name: "gemini", translate: translateWithGemini },
         { name: "grok", translate: translateWithGrok },
@@ -250,7 +289,7 @@ export async function POST(req: Request) {
         if (!key) continue; // all keys for this provider are rate-limited
 
         try {
-          rawAIResponse = await provider.translate(key, uncachedStrings, sourceLocale, targetLocale);
+          rawAIResponse = await provider.translate(key, uncachedStrings, sourceLocale, targetLocale, controls);
           providerName = provider.name;
           break; // success — stop trying
         } catch (error) {
@@ -270,10 +309,9 @@ export async function POST(req: Request) {
       }
 
       if (!aiTranslations || Object.keys(aiTranslations).length === 0) {
-        return NextResponse.json(
-          { error: "All translation providers are currently rate-limited. Please try again shortly." },
-          { status: 503, headers: { "Retry-After": "60" } }
-        );
+        return fail(503, "providers_busy", "All translation providers are currently rate-limited. Please try again shortly.", {
+          "Retry-After": "60",
+        });
       }
 
       // Merge AI translations into result and store in cache
@@ -284,7 +322,7 @@ export async function POST(req: Request) {
         if (translated) {
           translations[s.key] = translated;
           cacheEntries.push({
-            hash: cacheHash(s.original, sourceLocale, targetLocale, projectIdStr),
+            hash: cacheHash(s.original, sourceLocale, targetLocale, projectIdStr, variant),
             original: s.original,
             sourceLocale,
             targetLocale,
@@ -299,10 +337,11 @@ export async function POST(req: Request) {
         TranslationCache.insertMany(cacheEntries, { ordered: false }).catch(() => {});
       }
 
-      // Log usage (only count strings actually sent to AI)
+      // Log usage for the strings the model actually RETURNED (validated) — a
+      // string it dropped or that failed validation isn't billed.
       await UsageLog.create({
         projectId: project._id,
-        stringsTranslated: uncachedStrings.length,
+        stringsTranslated: cacheEntries.length,
         tokensUsed: 0,
         provider: providerName,
         locale: targetLocale,
@@ -323,9 +362,10 @@ async function translateWithGemini(
   apiKey: string,
   strings: TranslationString[],
   sourceLocale: string,
-  targetLocale: string
+  targetLocale: string,
+  controls: Controls = {},
 ): Promise<Record<string, unknown>> {
-  const prompt = buildPrompt(strings, sourceLocale, targetLocale);
+  const { system, user: prompt } = buildTranslationPrompt({ sourceLocale, targetLocale, strings, ...controls });
 
   // H3: Timeout for AI provider calls
   const controller = new AbortController();
@@ -342,7 +382,7 @@ async function translateWithGemini(
         },
         body: JSON.stringify({
           system_instruction: {
-            parts: [{ text: systemPrompt(sourceLocale, targetLocale) }],
+            parts: [{ text: system }],
           },
           contents: [{ parts: [{ text: prompt }] }],
           generationConfig: {
@@ -379,9 +419,10 @@ async function translateWithGrok(
   apiKey: string,
   strings: TranslationString[],
   sourceLocale: string,
-  targetLocale: string
+  targetLocale: string,
+  controls: Controls = {},
 ): Promise<Record<string, unknown>> {
-  const prompt = buildPrompt(strings, sourceLocale, targetLocale);
+  const { system, user: prompt } = buildTranslationPrompt({ sourceLocale, targetLocale, strings, ...controls });
 
   // H3: Timeout for AI provider calls
   const controller = new AbortController();
@@ -397,7 +438,7 @@ async function translateWithGrok(
       body: JSON.stringify({
         model: "grok-2-latest",
         messages: [
-          { role: "system", content: systemPrompt(sourceLocale, targetLocale) },
+          { role: "system", content: system },
           { role: "user", content: prompt },
         ],
         response_format: { type: "json_object" },
@@ -425,26 +466,4 @@ async function translateWithGrok(
   } finally {
     clearTimeout(timeout);
   }
-}
-
-function systemPrompt(sourceLocale: string, targetLocale: string): string {
-  return `You are a professional translator. Translate text from ${sourceLocale} to ${targetLocale}.
-Rules:
-- Preserve placeholders like {name}, {count}, etc. exactly as-is
-- Preserve HTML tags exactly as-is
-- Maintain the same tone and style
-- Do NOT translate brand names or technical terms
-- Return ONLY valid JSON, no markdown wrapping`;
-}
-
-function buildPrompt(
-  strings: TranslationString[],
-  _sourceLocale: string,
-  _targetLocale: string
-): string {
-  const input: Record<string, string> = {};
-  for (const s of strings) {
-    input[s.key] = s.original;
-  }
-  return `Translate the following strings. Return a JSON object with the same keys and translated values:\n\n${JSON.stringify(input, null, 2)}`;
 }

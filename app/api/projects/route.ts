@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isValidLocale } from "@/lib/locale";
 import { requireUser } from "@/lib/auth";
 import { connectDB, Project, generateApiKey } from "@/lib/db";
 
@@ -29,7 +30,6 @@ export async function POST(req: Request) {
       await req.json();
 
     // M1: Input validation
-    const LOCALE_RE = /^[a-z]{2}(-[A-Z]{2})?$/;
 
     if (!name || typeof name !== "string" || name.trim().length === 0) {
       return NextResponse.json(
@@ -43,7 +43,7 @@ export async function POST(req: Request) {
         { status: 400 }
       );
     }
-    if (sourceLocale && !LOCALE_RE.test(sourceLocale)) {
+    if (sourceLocale && !isValidLocale(sourceLocale)) {
       return NextResponse.json(
         { error: "Invalid sourceLocale format" },
         { status: 400 }
@@ -57,7 +57,7 @@ export async function POST(req: Request) {
         );
       }
       for (const loc of targetLocales) {
-        if (typeof loc !== "string" || !LOCALE_RE.test(loc)) {
+        if (!isValidLocale(loc)) {
           return NextResponse.json(
             { error: `Invalid locale in targetLocales: ${loc}` },
             { status: 400 }
