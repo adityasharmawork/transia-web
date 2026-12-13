@@ -447,6 +447,24 @@ describe("managed providers: a live model, real fallback, and the platform time 
     expect(markRateLimited).not.toHaveBeenCalled();
   });
 
+  it("the Grok fallback calls grok-4.3 (grok-2 is retired); GROK_MODEL picks another", async () => {
+    keys.grok = true;
+    const bodies: any[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string, init: any) => {
+      if (url.includes("generativelanguage")) return new Response("busy", { status: 503 });
+      bodies.push(JSON.parse(init.body));
+      return grok({ k1: "Hola" });
+    }));
+    expect((await POST(req({}))).status).toBe(200);
+    expect(bodies[0].model).toBe("grok-4.3");
+    vi.stubEnv("GROK_MODEL", "grok-4.3-latest");
+    await POST(req({}));
+    expect(bodies[1].model).toBe("grok-4.3-latest");
+    vi.stubEnv("GROK_MODEL", "bad model\nid");
+    await POST(req({}));
+    expect(bodies[2].model).toBe("grok-4.3");
+  });
+
   it("GEMINI_MODEL written as models/<id> works; an unusable value falls back to the default", async () => {
     vi.stubEnv("GEMINI_MODEL", "models/gemini-flash-lite-latest");
     await POST(req({}));
