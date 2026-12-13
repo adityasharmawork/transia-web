@@ -7,6 +7,7 @@ const USER_ID = new mongoose.Types.ObjectId();
 const PROJECT_ID = new mongoose.Types.ObjectId();
 const logs = vi.hoisted(() => ({ rows: [] as any[] }));
 const db = vi.hoisted(() => ({
+  trusted: <T,>(o: T) => o,
   connectDB: vi.fn(async () => {}),
   CliToken: { findOne: vi.fn() },
   Project: { findOne: vi.fn() },

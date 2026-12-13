@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
-import { connectDB, Project, User, UsageLog, CliToken, hashToken, TranslationCache, cacheHash, hashApiKey } from "@/lib/db";
+import { connectDB, Project, User, UsageLog, CliToken, hashToken, TranslationCache, cacheHash, hashApiKey, trusted } from "@/lib/db";
 import { translateLimiter, checkRateLimit } from "@/lib/rate-limit";
 import { getAvailableKey, markRateLimited, hasKeys } from "@/lib/ai/key-pool";
 import { buildTranslationPrompt, type PromptContext } from "@/lib/ai/prompt";
+import { reserveStrings, releaseStrings, usagePeriod } from "@/lib/usage/quota";
 import { isValidLocale, canonicalLocale } from "@/lib/locale";
 
 const TIER_LIMITS: Record<string, number> = {
@@ -251,7 +252,7 @@ export async function POST(req: Request) {
     // Verify Bearer token (must exist and not be expired)
     const tokenDoc = await CliToken.findOne({
       tokenHash: hashToken(bearerToken),
-      expiresAt: { $gt: new Date() },
+      expiresAt: trusted({ $gt: new Date() }),
     });
     if (!tokenDoc) {
       return fail(401, "session_invalid", "Invalid or expired authentication token. Run 'transia login' to re-authenticate.");
@@ -312,20 +313,18 @@ export async function POST(req: Request) {
     }
 
 
-    // Check monthly usage
-    const monthStart = new Date();
-    monthStart.setDate(1);
-    monthStart.setHours(0, 0, 0, 0);
-
-    const monthlyUsage = await UsageLog.aggregate([
-      {
-        $match: {
-          projectId: project._id,
-          createdAt: { $gte: monthStart },
-        },
-      },
-      { $group: { _id: null, total: { $sum: "$stringsTranslated" } } },
-    ]);
+    // This month's MANAGED usage from the log — only to seed the month's counter
+    // the first time (lib/usage/quota.ts); the limit itself is enforced atomically.
+    // Only managed rows of this period count: BYOK usage the CLI logs isn't plan
+    // usage, and a request reserved on the 31st that logs on the 1st belongs to
+    // the 31st's month (review).
+    const seedUsage = async (): Promise<number> => {
+      const monthlyUsage = await UsageLog.aggregate([
+        { $match: { projectId: project._id, managed: true, period: usagePeriod() } },
+        { $group: { _id: null, total: { $sum: "$stringsTranslated" } } },
+      ]);
+      return monthlyUsage[0]?.total ?? 0;
+    };
 
     // Check translation cache for each string
     const translations: Record<string, string> = {};
@@ -336,7 +335,7 @@ export async function POST(req: Request) {
     // (Matched against the batch's terms — already filtered and size-capped.)
     const variantOf = (s: TranslationString) => controlsFingerprint(relevantControls(batchControls, [s.original]), s.context || undefined);
     const cacheHashes = strings.map((s) => cacheHash(s.original, sourceLocale, targetLocale, projectIdStr, variantOf(s)));
-    const cachedDocs = await TranslationCache.find({ hash: { $in: cacheHashes } }).lean();
+    const cachedDocs = await TranslationCache.find({ hash: trusted({ $in: cacheHashes }) }).lean();
     const cacheMap = new Map(cachedDocs.map((doc) => [doc.hash, doc.translated]));
 
     for (let i = 0; i < strings.length; i++) {
@@ -348,108 +347,126 @@ export async function POST(req: Request) {
       }
     }
 
-    // Only strings that need the model count against the plan: cache hits are
-    // free, and usage is logged for strings actually returned.
-    const currentUsage = monthlyUsage[0]?.total ?? 0;
-    if (uncachedStrings.length > 0 && currentUsage + uncachedStrings.length > monthlyLimit) {
-      return fail(429, "monthly_limit", `Monthly limit reached (${currentUsage}/${monthlyLimit} strings). Upgrade your plan for more.`);
+    // Only strings that need the model count against the plan (cache hits are
+    // free). They are RESERVED atomically before the model is called — parallel
+    // requests used to all pass against the same total — and whatever the model
+    // doesn't return is refunded below, on every exit path.
+    let reservedPeriod: string | null = null;
+    if (uncachedStrings.length > 0) {
+      reservedPeriod = await reserveStrings(project._id, uncachedStrings.length, monthlyLimit, seedUsage);
+      if (!reservedPeriod) {
+        return fail(429, "monthly_limit", `Monthly limit reached (${monthlyLimit} strings this month). Upgrade your plan for more.`);
+      }
     }
+    let billed = 0;
 
     // Increment hit count for cached entries (best-effort, non-blocking)
     if (cachedDocs.length > 0) {
       const hitHashes = cachedDocs.map((d) => d.hash);
       TranslationCache.updateMany(
-        { hash: { $in: hitHashes } },
+        { hash: trusted({ $in: hitHashes }) },
         { $inc: { hitCount: 1 } },
       ).catch(() => {});
     }
 
     // Translate uncached strings via AI provider (with key pool + fallback chain)
-    if (uncachedStrings.length > 0) {
-      const providerChain: Array<{
-        name: "gemini" | "grok";
-        translate: (key: string, strs: TranslationString[], src: string, tgt: string, controls: Controls) => Promise<ProviderReply>;
-      }> = [
-        { name: "gemini", translate: translateWithGemini },
-        { name: "grok", translate: translateWithGrok },
-      ];
+    try {
+      if (uncachedStrings.length > 0) {
+        const providerChain: Array<{
+          name: "gemini" | "grok";
+          translate: (key: string, strs: TranslationString[], src: string, tgt: string, controls: Controls) => Promise<ProviderReply>;
+        }> = [
+          { name: "gemini", translate: translateWithGemini },
+          { name: "grok", translate: translateWithGrok },
+        ];
 
-      let aiTranslations: Record<string, string> | null = null;
-      let rawAIResponse: Record<string, unknown> | null = null;
-      let providerName = "";
-      let tokensUsed = 0;
-      const promptControls = relevantControls(batchControls, uncachedStrings.map((s) => s.original));
+        let aiTranslations: Record<string, string> | null = null;
+        let rawAIResponse: Record<string, unknown> | null = null;
+        let providerName = "";
+        let tokensUsed = 0;
+        const promptControls = relevantControls(batchControls, uncachedStrings.map((s) => s.original));
 
-      for (const provider of providerChain) {
-        if (!hasKeys(provider.name)) continue;
+        for (const provider of providerChain) {
+          if (!hasKeys(provider.name)) continue;
 
-        const key = getAvailableKey(provider.name);
-        if (!key) continue; // all keys for this provider are rate-limited
+          const key = getAvailableKey(provider.name);
+          if (!key) continue; // all keys for this provider are rate-limited
 
-        try {
-          const reply = await provider.translate(key, uncachedStrings, sourceLocale, targetLocale, promptControls);
-          rawAIResponse = reply.data;
-          tokensUsed = reply.tokens;
-          providerName = provider.name;
-          break; // success — stop trying
-        } catch (error) {
-          const message = error instanceof Error ? error.message : "";
-          if (message.includes("429") || message.includes("rate")) {
-            // Parse Retry-After if available, default to 60s
-            markRateLimited(provider.name, key, 60_000);
-            continue; // try next provider
+          try {
+            const reply = await provider.translate(key, uncachedStrings, sourceLocale, targetLocale, promptControls);
+            rawAIResponse = reply.data;
+            tokensUsed = reply.tokens;
+            providerName = provider.name;
+            break; // success — stop trying
+          } catch (error) {
+            const message = error instanceof Error ? error.message : "";
+            if (message.includes("429") || message.includes("rate")) {
+              // Parse Retry-After if available, default to 60s
+              markRateLimited(provider.name, key, 60_000);
+              continue; // try next provider
+            }
+            throw error; // non-rate-limit error — bubble up
           }
-          throw error; // non-rate-limit error — bubble up
         }
-      }
 
-      // Validate AI response: ensure all values are safe flat strings
-      if (rawAIResponse) {
-        aiTranslations = validateAIResponse(rawAIResponse, new Map(uncachedStrings.map((s) => [s.key, s.original])));
-      }
+        // Validate AI response: ensure all values are safe flat strings
+        if (rawAIResponse) {
+          aiTranslations = validateAIResponse(rawAIResponse, new Map(uncachedStrings.map((s) => [s.key, s.original])));
+        }
 
-      if (!rawAIResponse) {
-        return fail(503, "providers_busy", "All translation providers are currently rate-limited. Please try again shortly.", {
-          "Retry-After": "60",
-        });
-      }
-      // The model answered but nothing was usable: an error, not "200, nothing".
-      if (!aiTranslations || Object.keys(aiTranslations).length === 0) {
-        return fail(502, "no_usable_translations", "The translation provider returned no usable translations. Please retry.");
-      }
-
-      // Merge AI translations into result and store in cache
-      const cacheEntries = [];
-
-      for (const s of uncachedStrings) {
-        const translated = aiTranslations[s.key];
-        if (translated) {
-          translations[s.key] = translated;
-          cacheEntries.push({
-            hash: cacheHash(s.original, sourceLocale, targetLocale, projectIdStr, variantOf(s)),
-            original: s.original,
-            sourceLocale,
-            targetLocale,
-            translated,
-            provider: providerName,
+        if (!rawAIResponse) {
+          return fail(503, "providers_busy", "All translation providers are currently rate-limited. Please try again shortly.", {
+            "Retry-After": "60",
           });
         }
+        // The model answered but nothing was usable: an error, not "200, nothing".
+        if (!aiTranslations || Object.keys(aiTranslations).length === 0) {
+          return fail(502, "no_usable_translations", "The translation provider returned no usable translations. Please retry.");
+        }
+
+        // Merge AI translations into result and store in cache
+        const cacheEntries = [];
+
+        for (const s of uncachedStrings) {
+          const translated = aiTranslations[s.key];
+          if (translated) {
+            translations[s.key] = translated;
+            cacheEntries.push({
+              hash: cacheHash(s.original, sourceLocale, targetLocale, projectIdStr, variantOf(s)),
+              original: s.original,
+              sourceLocale,
+              targetLocale,
+              translated,
+              provider: providerName,
+            });
+          }
+        }
+
+        // Log usage for the strings the model actually RETURNED (validated) — a
+        // string it dropped or that failed validation isn't billed. Logged BEFORE
+        // caching: if logging fails, a retry must not be served free from cache.
+        await UsageLog.create({
+          projectId: project._id,
+          stringsTranslated: cacheEntries.length,
+          tokensUsed,
+          provider: providerName,
+          locale: targetLocale,
+          managed: true,
+          period: reservedPeriod ?? undefined,
+        });
+        // Only now is it billed: if the log write throws, nothing is delivered
+        // and the reservation is refunded below.
+        billed = cacheEntries.length;
+
+        // Store in cache (best-effort, non-blocking, ignore duplicates)
+        if (cacheEntries.length > 0) {
+          TranslationCache.insertMany(cacheEntries, { ordered: false }).catch(() => {});
+        }
       }
-
-      // Log usage for the strings the model actually RETURNED (validated) — a
-      // string it dropped or that failed validation isn't billed. Logged BEFORE
-      // caching: if logging fails, a retry must not be served free from cache.
-      await UsageLog.create({
-        projectId: project._id,
-        stringsTranslated: cacheEntries.length,
-        tokensUsed,
-        provider: providerName,
-        locale: targetLocale,
-      });
-
-      // Store in cache (best-effort, non-blocking, ignore duplicates)
-      if (cacheEntries.length > 0) {
-        TranslationCache.insertMany(cacheEntries, { ordered: false }).catch(() => {});
+    } finally {
+      // Refund what was reserved but not returned (dropped strings, 502/503, errors).
+      if (reservedPeriod && uncachedStrings.length > billed) {
+        await releaseStrings(project._id, reservedPeriod, uncachedStrings.length - billed).catch(() => {});
       }
     }
 

@@ -6,6 +6,7 @@ import { Webhook } from "svix";
 const hdrs = vi.hoisted(() => ({ store: {} as Record<string, string> }));
 vi.mock("next/headers", () => ({ headers: async () => ({ get: (k: string) => hdrs.store[k] ?? null }) }));
 vi.mock("@/lib/db", () => ({
+  trusted: <T,>(o: T) => o,
   connectDB: vi.fn(async () => {}),
   User: { findOneAndUpdate: vi.fn(async () => ({ _id: "u1", referralCode: "R1" })), findOneAndDelete: vi.fn(async () => ({})) },
 }));

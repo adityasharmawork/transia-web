@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireUser } from "@/lib/auth";
 import { connectDB, Project, AnalyticsEvent } from "@/lib/db";
+import { trusted } from "@/lib/db";
 
 // 0 = lifetime (no date filter applied)
 const TIER_RETENTION_DAYS: Record<string, number> = {
@@ -52,7 +53,7 @@ export async function GET(
         ? new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000)
         : null;
 
-    const dateFilter = since ? { createdAt: { $gte: since } } : {};
+    const dateFilter = since ? { createdAt: trusted({ $gte: since }) } : {};
 
     // Language distribution
     const languageDistribution = await AnalyticsEvent.aggregate([
