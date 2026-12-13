@@ -25,16 +25,24 @@ const FETCH_TIMEOUT_MS = 30_000;
 export const maxDuration = 60;
 const AI_DEADLINE_MS = 45_000;
 const MIN_ATTEMPT_MS = 5_000;
-// Google retires pinned model IDs (gemini-2.0-flash now answers 404). The
-// floating Flash alias is what the CLI's own-key mode uses; GEMINI_MODEL pins
-// another one (e.g. gemini-flash-lite-latest) without a code change.
+// Providers retire pinned model IDs (gemini-2.0-flash and grok-2-latest no
+// longer answer). Gemini uses the floating Flash alias (what the CLI's own-key
+// mode uses); Grok uses grok-4.3 (founder decision 2026-12-13). GEMINI_MODEL /
+// GROK_MODEL pin another one without a code change.
 const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
-function geminiModel(): string {
-  const raw = process.env.GEMINI_MODEL?.trim().replace(/^models\//, "");
-  if (!raw) return DEFAULT_GEMINI_MODEL;
+const DEFAULT_GROK_MODEL = "grok-4.3";
+function modelFromEnv(variable: string, fallback: string): string {
+  const raw = process.env[variable]?.trim().replace(/^models\//, "");
+  if (!raw) return fallback;
   if (/^[a-z0-9][a-z0-9.-]*$/i.test(raw)) return raw;
-  console.error(`GEMINI_MODEL "${raw.slice(0, 60)}" isn't a model ID — using ${DEFAULT_GEMINI_MODEL}.`);
-  return DEFAULT_GEMINI_MODEL;
+  console.error(`${variable} "${raw.slice(0, 60)}" isn't a model ID — using ${fallback}.`);
+  return fallback;
+}
+function geminiModel(): string {
+  return modelFromEnv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL);
+}
+function grokModel(): string {
+  return modelFromEnv("GROK_MODEL", DEFAULT_GROK_MODEL);
 }
 
 /** A provider's non-2xx answer, classified by status (never by message text). */
@@ -606,7 +614,7 @@ async function translateWithGrok(
         Authorization: `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: "grok-2-latest",
+        model: grokModel(),
         messages: [
           { role: "system", content: system },
           { role: "user", content: prompt },
