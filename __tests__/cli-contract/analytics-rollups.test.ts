@@ -106,3 +106,19 @@ describe("analytics from daily rollups", () => {
     expect(r.languageDistribution.map((l) => l.locale)).toContain("ja");
   });
 });
+
+describe("security: page cardinality is bounded inside the pipeline", () => {
+  it("thousands of distinct page URLs in a day keep only that day's top pages", async () => {
+    const many = Array.from({ length: 1500 }, (_, i) =>
+      ev("widget.language_selected", daysAgo(2), { locale: "es", pageUrl: `https://shop.example/p/${i}` }),
+    );
+    many.push(...Array.from({ length: 5 }, () => ev("widget.language_selected", daysAgo(2), { locale: "es", pageUrl: "https://shop.example/hot" })));
+    await AnalyticsEvent.insertMany(many);
+    const r = await projectAnalytics(P, 30, NOW);
+    expect(r.topPages[0]).toEqual({ page: "https://shop.example/hot", count: 5 });
+    expect(r.topPages).toHaveLength(10);
+    const day = await AnalyticsDaily.findOne({ projectId: P, date: "2026-12-11" }).lean();
+    expect(day!.pages.length).toBeLessThanOrEqual(200);
+    expect(day!.switches).toBe(1505);
+  });
+});

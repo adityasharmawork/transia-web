@@ -3,7 +3,12 @@ import { AnalyticsEvent } from "@/lib/db/models/analytics-event";
 import { AnalyticsDaily, type IAnalyticsDaily, type ICount } from "@/lib/db/models/analytics-daily";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const MAX_PAGES_PER_DAY = 1000;
+// Page URLs come from the public widget (anyone with the public key can post
+// distinct ones): only each day's top pages are kept, INSIDE the pipeline, and
+// missing days are rolled up a week at a time — a $facet result is one ≤16 MB
+// document (security review).
+const MAX_PAGES_PER_DAY = 200;
+const ROLLUP_CHUNK_DAYS = 7;
 
 /** UTC "YYYY-MM-DD". */
 export const utcDay = (d: Date): string => d.toISOString().slice(0, 10);
@@ -29,6 +34,12 @@ async function aggregateDays(projectId: mongoose.Types.ObjectId, from: Date, to:
         pages: [
           { $match: { eventType: "widget.language_selected" } },
           { $group: { _id: { day, key: "$pageUrl" }, n: { $sum: 1 } } },
+          {
+            $group: {
+              _id: "$_id.day",
+              top: { $topN: { n: MAX_PAGES_PER_DAY, sortBy: { n: -1, "_id.key": 1 }, output: { key: "$_id.key", n: "$n" } } },
+            },
+          },
         ],
         countries: [
           { $match: { eventType: "widget.loaded", country: { $ne: "" } } },
@@ -36,7 +47,7 @@ async function aggregateDays(projectId: mongoose.Types.ObjectId, from: Date, to:
         ],
       },
     },
-  ]);
+  ]).option({ allowDiskUse: true });
   const out = new Map<string, DayCounts>();
   const get = (d: string) => {
     if (!out.has(d)) out.set(d, { date: d, loads: 0, switches: 0, locales: [], pages: [], countries: [] });
@@ -47,11 +58,11 @@ async function aggregateDays(projectId: mongoose.Types.ObjectId, from: Date, to:
     if (t._id.type === "widget.loaded") c.loads += t.n;
     else if (t._id.type === "widget.language_selected") c.switches += t.n;
   }
-  for (const dim of ["locales", "pages", "countries"] as const) {
+  for (const dim of ["locales", "countries"] as const) {
     for (const r of facets?.[dim] ?? []) get(r._id.day)[dim].push({ key: r._id.key ?? "", count: r.n });
   }
-  for (const c of out.values()) {
-    c.pages = c.pages.sort((a, b) => b.count - a.count).slice(0, MAX_PAGES_PER_DAY);
+  for (const r of facets?.pages ?? []) {
+    for (const t of r.top ?? []) get(r._id).pages.push({ key: t.key ?? "", count: t.n });
   }
   return out;
 }
@@ -71,7 +82,13 @@ async function ensureRollups(projectId: mongoose.Types.ObjectId, fromDay: string
     (await AnalyticsDaily.find({ projectId, date: { $gte: fromDay, $lt: todayExclusive } }, { date: 1 }).lean()).map((d) => d.date),
   );
   const missing = wanted.filter((d) => !have.has(d));
-  if (missing.length === 0) return;
+  for (let i = 0; i < missing.length; i += ROLLUP_CHUNK_DAYS) {
+    await rollupChunk(projectId, missing.slice(i, i + ROLLUP_CHUNK_DAYS));
+  }
+}
+
+/** Roll up one chunk of missing days (≤ ROLLUP_CHUNK_DAYS) with one aggregation. */
+async function rollupChunk(projectId: mongoose.Types.ObjectId, missing: string[]): Promise<void> {
   const counts = await aggregateDays(projectId, dayStart(missing[0]), new Date(dayStart(missing[missing.length - 1]).getTime() + DAY_MS));
   await AnalyticsDaily.bulkWrite(
     missing.map((date) => {
