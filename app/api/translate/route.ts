@@ -17,6 +17,21 @@ const MAX_KEY_LENGTH = 500;
 const MAX_ORIGINAL_LENGTH = 5000;
 const MAX_CONTEXT_LENGTH = 1000;
 const FETCH_TIMEOUT_MS = 30_000;
+// The platform kills the function at maxDuration, and then no `finally` runs:
+// the strings reserved for the request would stay reserved until the month
+// resets. So the whole provider chain gets a budget counted from the start of
+// the request (a slow cold start shrinks it), leaving time for the usage log,
+// the refund and the response.
+export const maxDuration = 60;
+const AI_DEADLINE_MS = 45_000;
+const MIN_ATTEMPT_MS = 5_000;
+// Google retires pinned model IDs (gemini-2.0-flash now answers 404). The
+// floating Flash alias is what the CLI's own-key mode uses; GEMINI_MODEL pins
+// another one (e.g. gemini-flash-lite-latest) without a code change.
+const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
+function geminiModel(): string {
+  return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+}
 // What a project may configure (validated) — only the terms that occur in a
 // batch are sent to the model, within MAX_CONTROL_CHARS.
 const MAX_GLOSSARY_ENTRIES = 1000;
@@ -213,6 +228,7 @@ function validateBody(
 }
 
 export async function POST(req: Request) {
+  const startedAt = Date.now();
   try {
     // C3: Verify Bearer token authentication
     const authHeader = req.headers.get("Authorization");
@@ -374,7 +390,7 @@ export async function POST(req: Request) {
       if (uncachedStrings.length > 0) {
         const providerChain: Array<{
           name: "gemini" | "grok";
-          translate: (key: string, strs: TranslationString[], src: string, tgt: string, controls: Controls) => Promise<ProviderReply>;
+          translate: (key: string, strs: TranslationString[], src: string, tgt: string, controls: Controls, timeoutMs: number) => Promise<ProviderReply>;
         }> = [
           { name: "gemini", translate: translateWithGemini },
           { name: "grok", translate: translateWithGrok },
@@ -386,14 +402,27 @@ export async function POST(req: Request) {
         let tokensUsed = 0;
         const promptControls = relevantControls(batchControls, uncachedStrings.map((s) => s.original));
 
+        // Any failure (a retired model's 404, a 5xx, a timeout, bad JSON) moves on
+        // to the next provider while the time budget lasts; only rate limits
+        // also park the key.
+        const deadline = startedAt + AI_DEADLINE_MS;
+        let providerFailed = false;
         for (const provider of providerChain) {
           if (!hasKeys(provider.name)) continue;
+          const remaining = deadline - Date.now();
+          if (remaining < MIN_ATTEMPT_MS) {
+            providerFailed = true; // out of time, not rate-limited
+            break;
+          }
 
           const key = getAvailableKey(provider.name);
           if (!key) continue; // all keys for this provider are rate-limited
 
           try {
-            const reply = await provider.translate(key, uncachedStrings, sourceLocale, targetLocale, promptControls);
+            const reply = await provider.translate(
+              key, uncachedStrings, sourceLocale, targetLocale, promptControls,
+              Math.min(FETCH_TIMEOUT_MS, remaining),
+            );
             rawAIResponse = reply.data;
             tokensUsed = reply.tokens;
             providerName = provider.name;
@@ -403,9 +432,10 @@ export async function POST(req: Request) {
             if (message.includes("429") || message.includes("rate")) {
               // Parse Retry-After if available, default to 60s
               markRateLimited(provider.name, key, 60_000);
-              continue; // try next provider
+            } else {
+              providerFailed = true;
+              console.error(`Translation provider ${provider.name} failed:`, message || "Unknown error");
             }
-            throw error; // non-rate-limit error — bubble up
           }
         }
 
@@ -414,6 +444,9 @@ export async function POST(req: Request) {
           aiTranslations = validateAIResponse(rawAIResponse, new Map(uncachedStrings.map((s) => [s.key, s.original])));
         }
 
+        if (!rawAIResponse && providerFailed) {
+          return fail(502, "provider_error", "The translation provider failed or timed out. Please retry.");
+        }
         if (!rawAIResponse) {
           return fail(503, "providers_busy", "All translation providers are currently rate-limited. Please try again shortly.", {
             "Retry-After": "60",
@@ -486,16 +519,17 @@ async function translateWithGemini(
   sourceLocale: string,
   targetLocale: string,
   controls: Controls = {},
+  timeoutMs: number = FETCH_TIMEOUT_MS,
 ): Promise<ProviderReply> {
   const { system, user: prompt } = buildTranslationPrompt({ sourceLocale, targetLocale, strings, ...controls });
 
   // H3: Timeout for AI provider calls
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(geminiModel())}:generateContent`,
       {
         method: "POST",
         headers: {
@@ -544,12 +578,13 @@ async function translateWithGrok(
   sourceLocale: string,
   targetLocale: string,
   controls: Controls = {},
+  timeoutMs: number = FETCH_TIMEOUT_MS,
 ): Promise<ProviderReply> {
   const { system, user: prompt } = buildTranslationPrompt({ sourceLocale, targetLocale, strings, ...controls });
 
   // H3: Timeout for AI provider calls
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const res = await fetch("https://api.x.ai/v1/chat/completions", {

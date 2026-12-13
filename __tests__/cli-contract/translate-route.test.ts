@@ -3,7 +3,7 @@
 // billing only for translations returned, machine-readable auth codes, and the
 // SAME translation instructions as BYOK (ICU/plural rules, context, glossary,
 // do-not-translate, formality, format).
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import mongoose from "mongoose";
 
 const USER_ID = new mongoose.Types.ObjectId();
@@ -30,9 +30,10 @@ vi.mock("@/lib/usage/quota", () => ({
   }),
   releaseStrings: vi.fn(async (_p: unknown, _period: string, n: number) => void quota.released.push(n)),
 }));
+const keys = vi.hoisted(() => ({ grok: false }));
 vi.mock("@/lib/ai/key-pool", () => ({
-  hasKeys: (p: string) => p === "gemini",
-  getAvailableKey: () => "gemini-pool-key",
+  hasKeys: (p: string) => p === "gemini" || (p === "grok" && keys.grok),
+  getAvailableKey: (p: string) => `${p}-pool-key`,
   markRateLimited: vi.fn(),
 }));
 vi.mock("@/lib/db", () => ({
@@ -59,6 +60,7 @@ import { POST } from "@/app/api/translate/route";
 const TOKEN = "trn_cli_" + "t".repeat(32);
 const KEY = "trn_live_" + "k".repeat(32);
 let sent: any[] = [];
+let urls: string[] = [];
 let aiReply: Record<string, string> = {};
 let aiTokens = 0;
 
@@ -81,11 +83,14 @@ beforeEach(() => {
   quota.reserved = [];
   quota.released = [];
   sent = [];
+  urls = [];
+  keys.grok = false;
   aiReply = { k1: "Hola" };
   aiTokens = 0;
   vi.stubGlobal(
     "fetch",
-    vi.fn(async (_url: string, init: any) => {
+    vi.fn(async (url: string, init: any) => {
+      urls.push(url);
       sent.push(JSON.parse(init.body));
       return new Response(
         JSON.stringify({
@@ -333,7 +338,7 @@ describe("quota: strings are reserved up front and unreturned ones refunded", ()
   });
   it("a provider failure refunds the reservation", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 500 })));
-    expect((await POST(req({}))).status).toBe(500);
+    expect((await POST(req({}))).status).toBe(502);
     expect(quota.released).toEqual([1]);
   });
 });
@@ -354,5 +359,79 @@ describe("quota review follow-ups", () => {
     const { UsageLog } = await import("@/lib/db");
     const match = (vi.mocked(UsageLog.aggregate).mock.calls[0][0] as any[])[0].$match;
     expect(match).toMatchObject({ managed: true, period: "2026-12" });
+  });
+});
+
+describe("managed providers: a live model, real fallback, and the platform time limit", () => {
+  const grok = (reply: Record<string, string>) =>
+    new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(reply) } }], usage: { total_tokens: 7 } }), { status: 200 });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+  });
+
+  it("calls a Gemini model that exists (gemini-2.0-flash was retired: Google answers 404)", async () => {
+    expect((await POST(req({}))).status).toBe(200);
+    expect(urls[0]).toContain("/models/gemini-flash-latest:generateContent");
+  });
+
+  it("GEMINI_MODEL picks another model without a code change", async () => {
+    vi.stubEnv("GEMINI_MODEL", "gemini-flash-lite-latest");
+    await POST(req({}));
+    expect(urls[0]).toContain("/models/gemini-flash-lite-latest:generateContent");
+  });
+
+  it("any provider error (not only 429) falls through to the next provider", async () => {
+    keys.grok = true;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      url.includes("generativelanguage") ? new Response("model retired", { status: 404 }) : grok({ k1: "Hola" })));
+    const res = await POST(req({}));
+    expect(res.status).toBe(200);
+    expect((await res.json()).translations).toEqual({ k1: "Hola" });
+    expect(db.created[0]).toMatchObject({ provider: "grok", stringsTranslated: 1 });
+  });
+
+  it("every provider failing is a coded 502 (retryable for the CLI), and the reservation is refunded", async () => {
+    keys.grok = true;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 500 })));
+    const res = await POST(req({}));
+    expect(res.status).toBe(502);
+    expect((await res.json()).code).toBe("provider_error");
+    expect(quota.released).toEqual([1]);
+    expect(db.created).toHaveLength(0);
+  });
+
+  it("a slow cold start plus a hanging provider still ends, refunded, well inside the function's time limit", async () => {
+    vi.useFakeTimers();
+    keys.grok = true;
+    const { connectDB } = await import("@/lib/db");
+    const start = Date.now();
+    vi.mocked(connectDB).mockImplementationOnce(async () => (vi.setSystemTime(Date.now() + 20_000), mongoose));
+    let abortedAt = 0;
+    const hang = vi.fn((_url: string, init: any) =>
+      new Promise<Response>((_resolve, reject) => {
+        init.signal.addEventListener("abort", () => {
+          abortedAt = Date.now();
+          reject(new DOMException("This operation was aborted", "AbortError"));
+        });
+      }));
+    vi.stubGlobal("fetch", hang);
+    const pending = POST(req({}));
+    await vi.advanceTimersByTimeAsync(120_000);
+    const res = await pending;
+    const { maxDuration } = await import("@/app/api/translate/route");
+    expect(abortedAt).toBeGreaterThan(0);
+    // ≥10 s left for the usage log, the refund and the response.
+    expect(abortedAt - start).toBeLessThanOrEqual(maxDuration * 1000 - 10_000);
+    expect(hang).toHaveBeenCalledTimes(1); // no second provider started past the deadline
+    expect(res.status).toBe(502);
+    expect(quota.released).toEqual([1]);
+  });
+
+  it("a fast provider failure leaves time for the next one", async () => {
+    keys.grok = true;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
+      url.includes("generativelanguage") ? new Response("busy", { status: 503 }) : grok({ k1: "Hola" })));
+    expect((await POST(req({}))).status).toBe(200);
   });
 });
