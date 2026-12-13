@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { isValidLocale } from "@/lib/locale";
+import { isValidLocale, canonicalLocale } from "@/lib/locale";
 import { requireUser } from "@/lib/auth";
 import { connectDB, Project, generateApiKey } from "@/lib/db";
 
@@ -90,8 +90,8 @@ export async function POST(req: Request) {
       name: name.trim(),
       apiKeyHash: hash,
       apiKeyPrefix: prefix,
-      sourceLocale: sourceLocale || "en",
-      targetLocales: targetLocales || [],
+      sourceLocale: sourceLocale ? canonicalLocale(sourceLocale) : "en",
+      targetLocales: [...new Set(((targetLocales || []) as string[]).map(canonicalLocale))],
       outputFormat: outputFormat || "next-intl",
     });
 

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { isValidLocale } from "@/lib/locale";
+import { isValidLocale, canonicalLocale } from "@/lib/locale";
 import { headers } from "next/headers";
 import { connectDB, AnalyticsEvent, Project } from "@/lib/db";
 import { analyticsEventLimiter, getClientIp, checkRateLimit } from "@/lib/rate-limit";
@@ -121,7 +121,8 @@ export async function POST(req: Request) {
       .map(({ e, p }) => ({
         projectId: p!.id,
         eventType: e.eventType,
-        locale: e.locale || "",
+        // Canonical, so en-us and en-US are one locale in the stats.
+        locale: e.locale ? canonicalLocale(e.locale) : "",
         pageUrl: stripPageUrl(e.pageUrl || ""),
         userAgent,
         country,
