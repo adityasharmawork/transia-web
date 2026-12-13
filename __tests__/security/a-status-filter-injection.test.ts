@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import crypto from "crypto";
 
 const db = vi.hoisted(() => ({
+  trusted: <T,>(o: T) => o,
   connectDB: vi.fn(async () => {}),
   CliSession: { findOne: vi.fn(), deleteOne: vi.fn(async () => ({})) },
   CliToken: { create: vi.fn(async () => ({})) },

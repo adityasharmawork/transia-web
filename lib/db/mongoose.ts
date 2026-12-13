@@ -2,6 +2,10 @@ import mongoose from "mongoose";
 
 // SECURITY: neutralise query-operator injection on every findOne/find filter.
 // Attacker-supplied objects like { $ne: null } are wrapped in { $eq: ... }.
+// That ALSO rewrites operators our own code builds ({ expiresAt: { $gt: now } }
+// became a literal match and threw CastError — every CLI-authenticated route,
+// the managed translate path, analytics intake and discounts broke). Mark those
+// with trusted() (lib/db/trusted.ts); never wrap a value from a request.
 mongoose.set("sanitizeFilter", true);
 
 const MONGODB_URI = process.env.MONGODB_URI;

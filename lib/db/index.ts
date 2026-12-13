@@ -1,4 +1,5 @@
 export { connectDB } from "./mongoose";
+export { trusted } from "./trusted";
 export { User, type IUser } from "./models/user";
 export { Project, generateApiKey, hashApiKey, type IProject } from "./models/project";
 export { UsageLog, type IUsageLog } from "./models/usage-log";

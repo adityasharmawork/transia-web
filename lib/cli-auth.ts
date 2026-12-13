@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { connectDB, CliToken, hashToken, User, type IUser } from "@/lib/db";
+import { trusted } from "@/lib/db";
 
 /**
  * Authenticate a request using a CLI token (Bearer trn_cli_*).
@@ -19,7 +20,7 @@ export async function requireCliUser(
 
   const tokenDoc = await CliToken.findOne({
     tokenHash: hashToken(token),
-    expiresAt: { $gt: new Date() },
+    expiresAt: trusted({ $gt: new Date() }),
   });
   if (!tokenDoc) {
     return NextResponse.json(

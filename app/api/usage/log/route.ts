@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { connectDB, CliToken, hashToken, Project, UsageLog, hashApiKey } from "@/lib/db";
 import { usageLogLimiter, checkRateLimit } from "@/lib/rate-limit";
+import { trusted } from "@/lib/db";
 
 export async function POST(req: Request) {
   const authHeader = req.headers.get("Authorization");
@@ -14,7 +15,7 @@ export async function POST(req: Request) {
 
   const tokenDoc = await CliToken.findOne({
     tokenHash: hashToken(token),
-    expiresAt: { $gt: new Date() },
+    expiresAt: trusted({ $gt: new Date() }),
   });
   if (!tokenDoc) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

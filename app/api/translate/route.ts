@@ -1,9 +1,9 @@
 import { NextResponse } from "next/server";
-import { connectDB, Project, User, UsageLog, CliToken, hashToken, TranslationCache, cacheHash, hashApiKey } from "@/lib/db";
+import { connectDB, Project, User, UsageLog, CliToken, hashToken, TranslationCache, cacheHash, hashApiKey, trusted } from "@/lib/db";
 import { translateLimiter, checkRateLimit } from "@/lib/rate-limit";
 import { getAvailableKey, markRateLimited, hasKeys } from "@/lib/ai/key-pool";
 import { buildTranslationPrompt, type PromptContext } from "@/lib/ai/prompt";
-import { reserveStrings, releaseStrings } from "@/lib/usage/quota";
+import { reserveStrings, releaseStrings, usagePeriod } from "@/lib/usage/quota";
 import { isValidLocale, canonicalLocale } from "@/lib/locale";
 
 const TIER_LIMITS: Record<string, number> = {
@@ -252,7 +252,7 @@ export async function POST(req: Request) {
     // Verify Bearer token (must exist and not be expired)
     const tokenDoc = await CliToken.findOne({
       tokenHash: hashToken(bearerToken),
-      expiresAt: { $gt: new Date() },
+      expiresAt: trusted({ $gt: new Date() }),
     });
     if (!tokenDoc) {
       return fail(401, "session_invalid", "Invalid or expired authentication token. Run 'transia login' to re-authenticate.");
@@ -313,13 +313,14 @@ export async function POST(req: Request) {
     }
 
 
-    // This month's usage from the log — only to seed the month's counter the
-    // first time (lib/usage/quota.ts); the limit itself is enforced atomically.
+    // This month's MANAGED usage from the log — only to seed the month's counter
+    // the first time (lib/usage/quota.ts); the limit itself is enforced atomically.
+    // Only managed rows of this period count: BYOK usage the CLI logs isn't plan
+    // usage, and a request reserved on the 31st that logs on the 1st belongs to
+    // the 31st's month (review).
     const seedUsage = async (): Promise<number> => {
-      const now = new Date();
-      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
       const monthlyUsage = await UsageLog.aggregate([
-        { $match: { projectId: project._id, createdAt: { $gte: monthStart } } },
+        { $match: { projectId: project._id, managed: true, period: usagePeriod() } },
         { $group: { _id: null, total: { $sum: "$stringsTranslated" } } },
       ]);
       return monthlyUsage[0]?.total ?? 0;
@@ -334,7 +335,7 @@ export async function POST(req: Request) {
     // (Matched against the batch's terms — already filtered and size-capped.)
     const variantOf = (s: TranslationString) => controlsFingerprint(relevantControls(batchControls, [s.original]), s.context || undefined);
     const cacheHashes = strings.map((s) => cacheHash(s.original, sourceLocale, targetLocale, projectIdStr, variantOf(s)));
-    const cachedDocs = await TranslationCache.find({ hash: { $in: cacheHashes } }).lean();
+    const cachedDocs = await TranslationCache.find({ hash: trusted({ $in: cacheHashes }) }).lean();
     const cacheMap = new Map(cachedDocs.map((doc) => [doc.hash, doc.translated]));
 
     for (let i = 0; i < strings.length; i++) {
@@ -363,7 +364,7 @@ export async function POST(req: Request) {
     if (cachedDocs.length > 0) {
       const hitHashes = cachedDocs.map((d) => d.hash);
       TranslationCache.updateMany(
-        { hash: { $in: hitHashes } },
+        { hash: trusted({ $in: hitHashes }) },
         { $inc: { hitCount: 1 } },
       ).catch(() => {});
     }
@@ -444,14 +445,18 @@ export async function POST(req: Request) {
         // Log usage for the strings the model actually RETURNED (validated) — a
         // string it dropped or that failed validation isn't billed. Logged BEFORE
         // caching: if logging fails, a retry must not be served free from cache.
-        billed = cacheEntries.length;
         await UsageLog.create({
           projectId: project._id,
           stringsTranslated: cacheEntries.length,
           tokensUsed,
           provider: providerName,
           locale: targetLocale,
+          managed: true,
+          period: reservedPeriod ?? undefined,
         });
+        // Only now is it billed: if the log write throws, nothing is delivered
+        // and the reservation is refunded below.
+        billed = cacheEntries.length;
 
         // Store in cache (best-effort, non-blocking, ignore duplicates)
         if (cacheEntries.length > 0) {

@@ -11,6 +11,7 @@ vi.mock("@upstash/redis", () => ({ Redis: class {} }));
 vi.mock("@/lib/rate-limit", () => ({ checkRateLimit: vi.fn(async () => null) }));
 vi.mock("@/lib/cli-auth", () => ({ requireCliUser: vi.fn(async () => USER), isAuthError: () => false }));
 vi.mock("@/lib/db", () => ({
+  trusted: <T,>(o: T) => o,
   connectDB: vi.fn(async () => {}),
   generateApiKey: () => ({ fullKey: "trn_live_x", hash: "h", prefix: "trn_live_x" }),
   Project: {

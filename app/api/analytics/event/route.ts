@@ -3,6 +3,7 @@ import { isValidLocale, canonicalLocale } from "@/lib/locale";
 import { headers } from "next/headers";
 import { connectDB, AnalyticsEvent, Project } from "@/lib/db";
 import { analyticsEventLimiter, getClientIp, checkRateLimit } from "@/lib/rate-limit";
+import { trusted } from "@/lib/db";
 
 const ALLOWED_EVENT_TYPES = new Set([
   "widget.loaded",
@@ -98,7 +99,7 @@ export async function POST(req: Request) {
 
     const uniqueKeys = [...new Set(validEvents.map((e) => e.projectId))];
     const projects = await Project.find({
-      publicKey: { $in: uniqueKeys },
+      publicKey: trusted({ $in: uniqueKeys }),
     }).lean();
 
     // publicKey -> { id, allowedOrigins }. Projects with analytics disabled are excluded.
