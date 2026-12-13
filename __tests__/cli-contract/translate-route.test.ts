@@ -406,7 +406,7 @@ describe("managed providers: a live model, real fallback, and the platform time 
     keys.grok = true;
     const { connectDB } = await import("@/lib/db");
     const start = Date.now();
-    vi.mocked(connectDB).mockImplementationOnce(async () => (vi.setSystemTime(Date.now() + 20_000), mongoose));
+    vi.mocked(connectDB).mockImplementationOnce(async () => (vi.setSystemTime(Date.now() + 25_000), mongoose));
     let abortedAt = 0;
     const hang = vi.fn((_url: string, init: any) =>
       new Promise<Response>((_resolve, reject) => {
@@ -428,10 +428,31 @@ describe("managed providers: a live model, real fallback, and the platform time 
     expect(quota.released).toEqual([1]);
   });
 
-  it("a fast provider failure leaves time for the next one", async () => {
-    keys.grok = true;
-    vi.stubGlobal("fetch", vi.fn(async (url: string) =>
-      url.includes("generativelanguage") ? new Response("busy", { status: 503 }) : grok({ k1: "Hola" })));
-    expect((await POST(req({}))).status).toBe(200);
+  it("every provider rate-limited → 503 providers_busy with Retry-After, and the key is parked", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("slow down", { status: 429 })));
+    const res = await POST(req({}));
+    expect(res.status).toBe(503);
+    expect((await res.json()).code).toBe("providers_busy");
+    expect(res.headers.get("Retry-After")).toBe("60");
+    const { markRateLimited } = await import("@/lib/ai/key-pool");
+    expect(markRateLimited).toHaveBeenCalledWith("gemini", "gemini-pool-key", 60_000);
+    expect(quota.released).toEqual([1]);
+  });
+
+  it("a non-JSON reply that happens to contain \"rate\" is a provider error, not a rate limit", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("<i>rated 5 stars</i>", { status: 200 })));
+    const res = await POST(req({}));
+    expect(res.status).toBe(502);
+    const { markRateLimited } = await import("@/lib/ai/key-pool");
+    expect(markRateLimited).not.toHaveBeenCalled();
+  });
+
+  it("GEMINI_MODEL written as models/<id> works; an unusable value falls back to the default", async () => {
+    vi.stubEnv("GEMINI_MODEL", "models/gemini-flash-lite-latest");
+    await POST(req({}));
+    expect(urls[0]).toContain("/models/gemini-flash-lite-latest:generateContent");
+    vi.stubEnv("GEMINI_MODEL", "../../v1/files?x=");
+    await POST(req({}));
+    expect(urls[1]).toContain("/models/gemini-flash-latest:generateContent");
   });
 });

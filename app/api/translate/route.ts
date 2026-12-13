@@ -30,7 +30,18 @@ const MIN_ATTEMPT_MS = 5_000;
 // another one (e.g. gemini-flash-lite-latest) without a code change.
 const DEFAULT_GEMINI_MODEL = "gemini-flash-latest";
 function geminiModel(): string {
-  return process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
+  const raw = process.env.GEMINI_MODEL?.trim().replace(/^models\//, "");
+  if (!raw) return DEFAULT_GEMINI_MODEL;
+  if (/^[a-z0-9][a-z0-9.-]*$/i.test(raw)) return raw;
+  console.error(`GEMINI_MODEL "${raw.slice(0, 60)}" isn't a model ID — using ${DEFAULT_GEMINI_MODEL}.`);
+  return DEFAULT_GEMINI_MODEL;
+}
+
+/** A provider's non-2xx answer, classified by status (never by message text). */
+class ProviderHttpError extends Error {
+  constructor(provider: string, readonly status: number) {
+    super(`${provider} API error: ${status}`);
+  }
 }
 // What a project may configure (validated) — only the terms that occur in a
 // batch are sent to the model, within MAX_CONTROL_CHARS.
@@ -402,9 +413,10 @@ export async function POST(req: Request) {
         let tokensUsed = 0;
         const promptControls = relevantControls(batchControls, uncachedStrings.map((s) => s.original));
 
-        // Any failure (a retired model's 404, a 5xx, a timeout, bad JSON) moves on
-        // to the next provider while the time budget lasts; only rate limits
-        // also park the key.
+        // A provider that gives no reply (a retired model's 404, a 5xx, a timeout,
+        // a body that isn't the JSON asked for) hands over to the next one while
+        // the time budget lasts; a 429 also parks the key. A reply that parses
+        // but holds nothing usable is answered 502 below, without a retry.
         const deadline = startedAt + AI_DEADLINE_MS;
         let providerFailed = false;
         for (const provider of providerChain) {
@@ -429,7 +441,7 @@ export async function POST(req: Request) {
             break; // success — stop trying
           } catch (error) {
             const message = error instanceof Error ? error.message : "";
-            if (message.includes("429") || message.includes("rate")) {
+            if (error instanceof ProviderHttpError && error.status === 429) {
               // Parse Retry-After if available, default to 60s
               markRateLimited(provider.name, key, 60_000);
             } else {
@@ -551,7 +563,7 @@ async function translateWithGemini(
     );
 
     if (!res.ok) {
-      throw new Error(`Gemini API error: ${res.status}`);
+      throw new ProviderHttpError("Gemini", res.status);
     }
 
     const data = await res.json();
@@ -606,7 +618,7 @@ async function translateWithGrok(
     });
 
     if (!res.ok) {
-      throw new Error(`Grok API error: ${res.status}`);
+      throw new ProviderHttpError("Grok", res.status);
     }
 
     const data = await res.json();
