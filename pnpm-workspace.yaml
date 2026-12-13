@@ -1,4 +1,16 @@
+# Dependency build scripts. pnpm 11 reads `allowBuilds` and fails a strict
+# install on any build left undecided; pnpm 10 reads `ignoredBuiltDependencies`.
+# Both lists deny the same scripts, so neither version runs them:
+#   @clerk/shared          prints a telemetry notice, writes a file under ~/
+#   mongodb-memory-server  pre-downloads mongod (tests fetch it on first use)
+#   sharp, unrs-resolver   ship prebuilt binaries
+allowBuilds:
+  '@clerk/shared': false
+  mongodb-memory-server: false
+  sharp: false
+  unrs-resolver: false
 ignoredBuiltDependencies:
+  - '@clerk/shared'
   - mongodb-memory-server
   - sharp
   - unrs-resolver
