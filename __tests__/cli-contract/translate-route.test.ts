@@ -36,6 +36,7 @@ vi.mock("@/lib/ai/key-pool", () => ({
   markRateLimited: vi.fn(),
 }));
 vi.mock("@/lib/db", () => ({
+  trusted: <T,>(o: T) => o,
   connectDB: vi.fn(async () => {}),
   hashToken: (t: string) => `h:${t}`,
   hashApiKey: (k: string) => `h:${k}`,
@@ -334,5 +335,24 @@ describe("quota: strings are reserved up front and unreturned ones refunded", ()
     vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 500 })));
     expect((await POST(req({}))).status).toBe(500);
     expect(quota.released).toEqual([1]);
+  });
+});
+
+describe("quota review follow-ups", () => {
+  it("a failed usage-log write refunds the reservation (nothing was delivered)", async () => {
+    const { UsageLog } = await import("@/lib/db");
+    vi.mocked(UsageLog.create).mockRejectedValueOnce(new Error("write failed"));
+    const res = await POST(req({}));
+    expect(res.status).toBe(500);
+    expect(quota.reserved).toEqual([1]);
+    expect(quota.released).toEqual([1]);
+  });
+
+  it("managed usage rows say so and carry their month; the seed counts only those", async () => {
+    await POST(req({}));
+    expect(db.created[0]).toMatchObject({ managed: true, period: "2026-12" });
+    const { UsageLog } = await import("@/lib/db");
+    const match = (vi.mocked(UsageLog.aggregate).mock.calls[0][0] as any[])[0].$match;
+    expect(match).toMatchObject({ managed: true, period: "2026-12" });
   });
 });

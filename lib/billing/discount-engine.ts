@@ -1,6 +1,7 @@
 import type { CheckoutDiscountSource, IUser } from "@/lib/db";
 import { DiscountCoupon, SaleCampaign } from "@/lib/db";
 import type { PaidTier } from "./constants";
+import { trusted } from "@/lib/db";
 
 const COUPON_CODE_RE = /^[A-Z0-9_-]{3,32}$/;
 
@@ -108,8 +109,8 @@ export async function resolveBestDiscount(
     active: true,
     allowedTiers: input.tier,
     $and: [
-      { $or: [{ startsAt: null }, { startsAt: { $lte: now } }] },
-      { $or: [{ endsAt: null }, { endsAt: { $gte: now } }] },
+      { $or: [{ startsAt: null }, { startsAt: trusted({ $lte: now }) }] },
+      { $or: [{ endsAt: null }, { endsAt: trusted({ $gte: now }) }] },
     ],
   })
     .sort({ percentOff: -1, priority: -1, createdAt: 1 })

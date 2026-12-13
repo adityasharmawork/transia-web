@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireUser } from "@/lib/auth";
 import { connectDB, CliToken } from "@/lib/db";
+import { trusted } from "@/lib/db";
 
 // List all active tokens for the current user
 export async function GET() {
@@ -10,7 +11,7 @@ export async function GET() {
 
     const tokens = await CliToken.find({
       userId: user._id,
-      expiresAt: { $gt: new Date() },
+      expiresAt: trusted({ $gt: new Date() }),
     })
       .select("_id label createdAt expiresAt")
       .sort({ createdAt: -1 })

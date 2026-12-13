@@ -12,6 +12,7 @@ import { UsageCounter } from "@/lib/db/models/usage-counter";
 let mongod: MongoMemoryServer;
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();
+  mongoose.set("sanitizeFilter", true); // as lib/db/mongoose.ts does in the app
   await mongoose.connect(mongod.getUri());
   await UsageCounter.syncIndexes();
 }, 180_000);

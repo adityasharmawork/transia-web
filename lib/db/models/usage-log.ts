@@ -6,6 +6,10 @@ export interface IUsageLog extends Document {
   tokensUsed: number;
   provider: string;
   locale: string;
+  /** True for managed (Transia's keys) translations — the rows the plan limit counts. */
+  managed?: boolean;
+  /** The UTC month ("YYYY-MM") the strings were reserved in (lib/usage/quota.ts). */
+  period?: string;
   createdAt: Date;
 }
 
@@ -20,6 +24,8 @@ const usageLogSchema = new Schema<IUsageLog>({
   tokensUsed: { type: Number, required: true },
   provider: { type: String, required: true },
   locale: { type: String, required: true },
+  managed: { type: Boolean, default: false },
+  period: { type: String, default: null },
   createdAt: { type: Date, default: Date.now, index: true },
 });
 

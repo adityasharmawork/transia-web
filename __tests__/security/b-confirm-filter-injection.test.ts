@@ -5,6 +5,7 @@ import mongoose from "mongoose";
 const clerk = vi.hoisted(() => ({ auth: vi.fn(), clerkClient: vi.fn() }));
 vi.mock("@clerk/nextjs/server", () => clerk);
 const db = vi.hoisted(() => ({
+  trusted: <T,>(o: T) => o,
   connectDB: vi.fn(async () => {}),
   CliSession: { findOne: vi.fn() },
   User: { findOne: vi.fn(), findOneAndUpdate: vi.fn() },

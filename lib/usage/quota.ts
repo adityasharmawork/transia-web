@@ -1,5 +1,6 @@
 import type mongoose from "mongoose";
 import { UsageCounter } from "@/lib/db/models/usage-counter";
+import { trusted } from "@/lib/db/trusted";
 
 /** The UTC month a request counts against, "YYYY-MM". */
 export function usagePeriod(date = new Date()): string {
@@ -35,7 +36,7 @@ export async function reserveStrings(
     }
   }
   const updated = await UsageCounter.findOneAndUpdate(
-    { projectId, period, used: { $lte: limit - n } },
+    { projectId, period, used: trusted({ $lte: limit - n }) },
     { $inc: { used: n } },
     { new: true },
   );
@@ -45,5 +46,5 @@ export async function reserveStrings(
 /** Give back `n` reserved strings the model didn't return (never below zero). */
 export async function releaseStrings(projectId: mongoose.Types.ObjectId, period: string, n: number): Promise<void> {
   if (n <= 0) return;
-  await UsageCounter.updateOne({ projectId, period, used: { $gte: n } }, { $inc: { used: -n } });
+  await UsageCounter.updateOne({ projectId, period, used: trusted({ $gte: n }) }, { $inc: { used: -n } });
 }

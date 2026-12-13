@@ -6,6 +6,7 @@ import { connectDB, CheckoutIntent, Subscription, DiscountCoupon } from "@/lib/d
 import { billingCheckoutLimiter, checkRateLimit } from "@/lib/rate-limit";
 import { getStripe, PRICE_IDS } from "@/lib/stripe";
 import { getAppBaseUrl } from "@/lib/url";
+import { trusted } from "@/lib/db";
 
 interface CheckoutBody {
   tier: string;
@@ -64,7 +65,7 @@ export async function POST(req: Request) {
           active: true,
           $or: [
             { maxRedemptions: null },
-            { $expr: { $lt: ["$redemptionCount", "$maxRedemptions"] } },
+            { $expr: trusted({ $lt: ["$redemptionCount", "$maxRedemptions"] }) },
           ],
         },
         { $inc: { redemptionCount: 1 } },
@@ -84,7 +85,7 @@ export async function POST(req: Request) {
         userId: user._id,
         discountSource: "points",
         status: "pending",
-        createdAt: { $gte: pendingWindowStart },
+        createdAt: trusted({ $gte: pendingWindowStart }),
       }).lean();
 
       if (pendingPointsIntent) {

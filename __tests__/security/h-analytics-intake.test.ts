@@ -11,6 +11,7 @@ const PROJECT_ID = new mongoose.Types.ObjectId();
 const inserted = vi.hoisted(() => ({ docs: [] as any[] }));
 const row = vi.hoisted(() => ({ project: null as any }));
 vi.mock("@/lib/db", () => ({
+  trusted: <T,>(o: T) => o,
   connectDB: vi.fn(async () => {}),
   Project: { find: vi.fn(() => ({ lean: vi.fn(async () => [row.project]) })) },
   AnalyticsEvent: { insertMany: vi.fn(async (docs: any[]) => { inserted.docs.push(...docs); return docs; }) },
