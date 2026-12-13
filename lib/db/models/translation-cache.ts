@@ -34,9 +34,14 @@ export const TranslationCache: Model<ITranslationCache> =
  * Generate a cache key hash from the original string, locale pair, and project ID.
  * The projectId ensures tenant isolation — one user's translations never leak to another.
  */
-export function cacheHash(original: string, sourceLocale: string, targetLocale: string, projectId: string): string {
+/**
+ * `variant` fingerprints the translation controls (glossary, do-not-translate,
+ * formality, i18next format) so a changed glossary isn't answered from a cache
+ * entry made without it. Empty → the original key, so existing entries stay valid.
+ */
+export function cacheHash(original: string, sourceLocale: string, targetLocale: string, projectId: string, variant = ""): string {
   return crypto
     .createHash("sha256")
-    .update(`${projectId}|${original}|${sourceLocale}|${targetLocale}`)
+    .update(`${projectId}|${original}|${sourceLocale}|${targetLocale}${variant ? `|${variant}` : ""}`)
     .digest("hex");
 }

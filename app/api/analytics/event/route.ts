@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { isValidLocale, canonicalLocale } from "@/lib/locale";
 import { headers } from "next/headers";
 import { connectDB, AnalyticsEvent, Project } from "@/lib/db";
 import { analyticsEventLimiter, getClientIp, checkRateLimit } from "@/lib/rate-limit";
@@ -8,7 +9,6 @@ const ALLOWED_EVENT_TYPES = new Set([
   "widget.language_selected",
 ]);
 
-const LOCALE_RE = /^[a-z]{2}(-[A-Z]{2})?$/;
 const MAX_BATCH_SIZE = 50;
 const MAX_PAGE_URL_LENGTH = 2048;
 const PUBLIC_KEY_RE = /^trn_pub_[a-f0-9]{32}$/;
@@ -78,7 +78,7 @@ export async function POST(req: Request) {
       if (!e.projectId || typeof e.projectId !== "string") return false;
       if (!PUBLIC_KEY_RE.test(e.projectId)) return false;
       if (!ALLOWED_EVENT_TYPES.has(e.eventType)) return false;
-      if (e.locale && !LOCALE_RE.test(e.locale)) return false;
+      if (e.locale && !isValidLocale(e.locale)) return false;
       if (e.pageUrl && (typeof e.pageUrl !== "string" || e.pageUrl.length > MAX_PAGE_URL_LENGTH)) return false;
       return true;
     });
@@ -121,7 +121,8 @@ export async function POST(req: Request) {
       .map(({ e, p }) => ({
         projectId: p!.id,
         eventType: e.eventType,
-        locale: e.locale || "",
+        // Canonical, so en-us and en-US are one locale in the stats.
+        locale: e.locale ? canonicalLocale(e.locale) : "",
         pageUrl: stripPageUrl(e.pageUrl || ""),
         userAgent,
         country,

@@ -10,7 +10,7 @@ export async function requireCliUser(
 ): Promise<IUser | NextResponse> {
   const authHeader = req.headers.get("Authorization");
   if (!authHeader?.startsWith("Bearer trn_cli_")) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json({ error: "Unauthorized", code: "auth_header_missing" }, { status: 401 });
   }
 
   const token = authHeader.slice(7); // Remove "Bearer "
@@ -23,14 +23,14 @@ export async function requireCliUser(
   });
   if (!tokenDoc) {
     return NextResponse.json(
-      { error: "Token invalid or expired" },
+      { error: "Token invalid or expired", code: "session_invalid" },
       { status: 401 },
     );
   }
 
   const user = await User.findById(tokenDoc.userId);
   if (!user) {
-    return NextResponse.json({ error: "User not found" }, { status: 401 });
+    return NextResponse.json({ error: "User not found", code: "session_invalid" }, { status: 401 });
   }
 
   return user;
