@@ -275,3 +275,26 @@ describe("review (web): cache, cost containment, consistency", () => {
     expect(system()).not.toMatch(/ICU MessageFormat: text wrapped/);
   });
 });
+
+describe("security: control processing is bounded and happens only after auth", () => {
+  it("an unauthenticated request with huge controls is refused before any matching work", async () => {
+    const glossary = Object.fromEntries(Array.from({ length: 900 }, (_, i) => [`t${i}`.repeat(50), "x".repeat(400)]));
+    const res = await POST(req({ glossary }, null));
+    expect(res.status).toBe(401);
+  });
+  it("the raw controls have a total size cap (checked before auth, O(n))", async () => {
+    const glossary = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [`term${i}`, "y".repeat(400)]));
+    const res = await POST(req({ glossary }));
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/total/);
+  });
+  it("a free-tier request never reaches control processing", async () => {
+    db.user = { _id: USER_ID, tier: "free" };
+    const res = await POST(req({ glossary: { Hello: "Hola" } }));
+    expect(res.status).toBe(403);
+  });
+  it("CJK terms are still matched inside unspaced text", async () => {
+    await POST(req({ sourceLocale: "ja", strings: [{ key: "k1", original: "設定を開く" }], glossary: { 設定: "Settings" } }));
+    expect(sent[0].system_instruction.parts[0].text).toContain('"設定" → "Settings"');
+  });
+});

@@ -18,9 +18,11 @@ const MAX_CONTEXT_LENGTH = 1000;
 const FETCH_TIMEOUT_MS = 30_000;
 // What a project may configure (validated) — only the terms that occur in a
 // batch are sent to the model, within MAX_CONTROL_CHARS.
-const MAX_GLOSSARY_ENTRIES = 2000;
-const MAX_DNT_ENTRIES = 2000;
+const MAX_GLOSSARY_ENTRIES = 1000;
+const MAX_DNT_ENTRIES = 1000;
 const MAX_TERM_LENGTH = 500;
+// Total raw size of glossary + doNotTranslate, checked (O(n)) before auth.
+const MAX_CONTROLS_TOTAL_CHARS = 50_000;
 // The glossary/do-not-translate text a single request may put in the system
 // prompt (our key, our bill: a 1-string request could carry 300K chars).
 const MAX_CONTROL_CHARS = 16_000;
@@ -70,11 +72,31 @@ function sanitizeInline(text: string): string {
   return sanitizeText(text.replace(/[\r\n\t]+/g, " ")).trim();
 }
 
+/**
+ * A matcher for "does this term occur in `texts`" (case-insensitive). Words of a
+ * space-delimited script are checked against a word set first, so the substring
+ * scan runs only for terms whose words all occur (or for unspaced scripts like
+ * CJK, where there are no word boundaries to use).
+ */
+function termMatcher(texts: string[]): (term: string) => boolean {
+  const hay = texts.join("\n").toLowerCase();
+  const words = new Set(hay.split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+  const spaced = /^[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{N}\s'’.-]+$/u;
+  return (term: string) => {
+    const t = term.toLowerCase();
+    if (spaced.test(t)) {
+      const parts = t.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+      if (parts.length > 0 && !parts.every((w) => words.has(w))) return false;
+    }
+    return hay.includes(t);
+  };
+}
+
 /** The glossary / do-not-translate entries that occur in `texts` (case-insensitive). */
 function relevantControls(c: Controls, texts: string[]): Controls {
-  const hay = texts.join("\n").toLowerCase();
-  const glossary = Object.fromEntries(Object.entries(c.glossary ?? {}).filter(([from]) => hay.includes(from.toLowerCase())));
-  const doNotTranslate = (c.doNotTranslate ?? []).filter((t) => hay.includes(t.toLowerCase()));
+  const occurs = termMatcher(texts);
+  const glossary = Object.fromEntries(Object.entries(c.glossary ?? {}).filter(([from]) => occurs(from)));
+  const doNotTranslate = (c.doNotTranslate ?? []).filter((t) => occurs(t));
   return {
     ...c,
     glossary: Object.keys(glossary).length > 0 ? glossary : undefined,
@@ -148,6 +170,12 @@ function validateBody(
       return `doNotTranslate terms must be strings of at most ${MAX_TERM_LENGTH} chars`;
     }
   }
+  const controlsTotal =
+    Object.entries(body.glossary ?? {}).reduce((n, [k, v]) => n + k.length + String(v).length, 0) +
+    (body.doNotTranslate ?? []).reduce((n, t) => n + String(t).length, 0);
+  if (controlsTotal > MAX_CONTROLS_TOTAL_CHARS) {
+    return `glossary + doNotTranslate exceed ${MAX_CONTROLS_TOTAL_CHARS} characters in total`;
+  }
   if (body.formality !== undefined && body.formality !== null && !["formal", "informal", "neutral"].includes(body.formality)) {
     return "formality must be one of: formal, informal, neutral";
   }
@@ -204,26 +232,6 @@ export async function POST(req: Request) {
     // Canonical tags: es-mx and es-MX share the cache (and the prompt says es-MX).
     const sourceLocale = canonicalLocale(body.sourceLocale);
     const targetLocale = canonicalLocale(body.targetLocale);
-    const controls: Controls = {
-      glossary: body.glossary
-        ? Object.fromEntries(Object.entries(body.glossary).map(([k, v]) => [sanitizeInline(k), sanitizeInline(v)]).filter(([k]) => k !== ""))
-        : undefined,
-      doNotTranslate: body.doNotTranslate?.map(sanitizeInline).filter((t) => t !== ""),
-      formality: body.formality ?? undefined,
-      format: body.format ?? undefined,
-    };
-    // Only terms that occur in this batch are sent; even so, cap what one
-    // request may put in the system prompt.
-    const batchControls = relevantControls(controls, strings.map((s) => s.original));
-    const controlChars = JSON.stringify([batchControls.glossary ?? {}, batchControls.doNotTranslate ?? []]).length;
-    if (controlChars > MAX_CONTROL_CHARS) {
-      return fail(
-        400,
-        "controls_too_large",
-        `The glossary / doNotTranslate terms used by this batch exceed ${MAX_CONTROL_CHARS} characters — shorten them or send fewer strings per request.`,
-      );
-    }
-
     // Reject public keys — only private keys (trn_live_*) are valid for translation
     if (apiKey.startsWith("trn_pub_")) {
       return fail(403, "public_key", "Public keys (trn_pub_*) cannot be used for translations. Use your private API key (trn_live_*).");
@@ -270,16 +278,39 @@ export async function POST(req: Request) {
       // Same situation as an orphaned token elsewhere (lib/cli-auth): re-login.
       return fail(401, "session_invalid", "User not found. Run 'transia login' to re-authenticate.");
     }
+
+    const monthlyLimit = TIER_LIMITS[user.tier] ?? 0;
+    if (monthlyLimit === 0) {
+      return fail(403, "plan_required", "Managed translations are not available on the free tier. Upgrade to Pro at https://transia.dev/pricing");
+    }
+
+    // Translation controls are processed only now — for an authenticated,
+    // rate-limited, paying request (term matching is the costly part).
+    const controls: Controls = {
+      glossary: body.glossary
+        ? Object.fromEntries(Object.entries(body.glossary).map(([k, v]) => [sanitizeInline(k), sanitizeInline(v)]).filter(([k]) => k !== ""))
+        : undefined,
+      doNotTranslate: body.doNotTranslate?.map(sanitizeInline).filter((t) => t !== ""),
+      formality: body.formality ?? undefined,
+      format: body.format ?? undefined,
+    };
+    // Only terms that occur in this batch are sent; even so, cap what one
+    // request may put in the system prompt.
+    const batchControls = relevantControls(controls, strings.map((s) => s.original));
+    const controlChars = JSON.stringify([batchControls.glossary ?? {}, batchControls.doNotTranslate ?? []]).length;
+    if (controlChars > MAX_CONTROL_CHARS) {
+      return fail(
+        400,
+        "controls_too_large",
+        `The glossary / doNotTranslate terms used by this batch exceed ${MAX_CONTROL_CHARS} characters — shorten them or send fewer strings per request.`,
+      );
+    }
     // An older CLI doesn't send `format`: use the project's own.
     if (!controls.format && (project.outputFormat === "i18next" || project.outputFormat === "next-intl")) {
       controls.format = project.outputFormat;
       batchControls.format = project.outputFormat;
     }
 
-    const monthlyLimit = TIER_LIMITS[user.tier] ?? 0;
-    if (monthlyLimit === 0) {
-      return fail(403, "plan_required", "Managed translations are not available on the free tier. Upgrade to Pro at https://transia.dev/pricing");
-    }
 
     // Check monthly usage
     const monthStart = new Date();
@@ -302,7 +333,8 @@ export async function POST(req: Request) {
 
     const projectIdStr = project._id.toString();
     // Per string: only the controls that apply to IT, plus its context.
-    const variantOf = (s: TranslationString) => controlsFingerprint(relevantControls(controls, [s.original]), s.context || undefined);
+    // (Matched against the batch's terms — already filtered and size-capped.)
+    const variantOf = (s: TranslationString) => controlsFingerprint(relevantControls(batchControls, [s.original]), s.context || undefined);
     const cacheHashes = strings.map((s) => cacheHash(s.original, sourceLocale, targetLocale, projectIdStr, variantOf(s)));
     const cachedDocs = await TranslationCache.find({ hash: { $in: cacheHashes } }).lean();
     const cacheMap = new Map(cachedDocs.map((doc) => [doc.hash, doc.translated]));
