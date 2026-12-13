@@ -11,6 +11,7 @@ import { projectAnalytics } from "@/lib/analytics/rollup";
 let mongod: MongoMemoryServer;
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();
+  mongoose.set("sanitizeFilter", true); // as lib/db/mongoose.ts does in the app
   await mongoose.connect(mongod.getUri());
   await AnalyticsDaily.syncIndexes();
 }, 180_000);
@@ -86,7 +87,7 @@ describe("analytics from daily rollups", () => {
     expect(days).toContain("2026-12-12");
     expect(days).not.toContain("2026-12-13");
     // A closed day's raw events are immutable; prove the rollup is what's read.
-    await AnalyticsEvent.deleteMany({ createdAt: { $lt: new Date("2026-12-13T00:00:00Z") } });
+    await AnalyticsEvent.deleteMany({ createdAt: mongoose.trusted({ $lt: new Date("2026-12-13T00:00:00Z") }) });
     const again = await projectAnalytics(P, 30, NOW);
     expect(again.totalSwitches).toBe(4);
   });
@@ -120,5 +121,34 @@ describe("security: page cardinality is bounded inside the pipeline", () => {
     const day = await AnalyticsDaily.findOne({ projectId: P, date: "2026-12-11" }).lean();
     expect(day!.pages.length).toBeLessThanOrEqual(200);
     expect(day!.switches).toBe(1505);
+  });
+});
+
+describe("rollup review follow-ups", () => {
+  it("thousands of distinct locales in a day are capped inside the pipeline too", async () => {
+    const many = Array.from({ length: 3000 }, (_, i) => ev("widget.language_selected", daysAgo(3), { locale: `en-x-l${i}` }));
+    many.push(...Array.from({ length: 4 }, () => ev("widget.language_selected", daysAgo(3), { locale: "es" })));
+    await AnalyticsEvent.insertMany(many);
+    const r = await projectAnalytics(P, 30, NOW);
+    expect(r.topLanguage).toBe("es");
+    const day = await AnalyticsDaily.findOne({ projectId: P, date: "2026-12-10" }).lean();
+    expect(day!.locales.length).toBeLessThanOrEqual(100);
+  });
+
+  it("the window is exactly the plan's days (today + the 29 before it for 30)", async () => {
+    await AnalyticsEvent.insertMany([
+      ev("widget.language_selected", daysAgo(29), { locale: "es" }),
+      ev("widget.language_selected", daysAgo(30), { locale: "de" }),
+    ]);
+    const r = await projectAnalytics(P, 30, NOW);
+    expect(r.totalSwitches).toBe(1);
+  });
+
+  it("just after midnight, yesterday isn't closed yet (late events aren't lost)", async () => {
+    const justAfter = new Date("2026-12-13T00:02:00Z");
+    await AnalyticsEvent.insertMany([ev("widget.language_selected", new Date("2026-12-12T23:59:30Z"), { locale: "es" })]);
+    const r = await projectAnalytics(P, 30, justAfter);
+    expect(r.totalSwitches).toBe(1);
+    expect(await AnalyticsDaily.countDocuments({ projectId: P, date: "2026-12-12" })).toBe(0);
   });
 });

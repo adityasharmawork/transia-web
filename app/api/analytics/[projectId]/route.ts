@@ -14,8 +14,13 @@ export async function GET(
   _req: Request,
   { params }: { params: Promise<{ projectId: string }> }
 ) {
+  let user: Awaited<ReturnType<typeof requireUser>>;
   try {
-    const user = await requireUser();
+    user = await requireUser();
+  } catch {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  try {
     await connectDB();
 
     const { projectId } = await params;
@@ -52,7 +57,9 @@ export async function GET(
     // raw event on each dashboard load (lib/analytics/rollup.ts).
     const analytics = await projectAnalytics(project._id, retentionDays);
     return NextResponse.json({ ...analytics, retentionDays, analyticsEnabled: true });
-  } catch {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  } catch (error) {
+    // Not an auth problem: say so (it used to answer 401 for any failure).
+    console.error("Analytics error:", error instanceof Error ? error.message : "Unknown error");
+    return NextResponse.json({ error: "Analytics are temporarily unavailable." }, { status: 500 });
   }
 }
