@@ -17,6 +17,19 @@ const db = vi.hoisted(() => ({
   created: [] as any[],
 }));
 vi.mock("@/lib/rate-limit", () => ({ translateLimiter: {}, checkRateLimit: vi.fn(async () => null) }));
+// The atomic counter is tested against a real MongoDB in quota.test.ts; here it
+// is simulated so the route's reserve/refund bookkeeping is visible.
+const quota = vi.hoisted(() => ({ reserved: [] as number[], released: [] as number[] }));
+vi.mock("@/lib/usage/quota", () => ({
+  usagePeriod: () => "2026-12",
+  reserveStrings: vi.fn(async (_p: unknown, n: number, limit: number, seed: () => Promise<number>) => {
+    const used = await seed();
+    if (used + n > limit) return null;
+    quota.reserved.push(n);
+    return "2026-12";
+  }),
+  releaseStrings: vi.fn(async (_p: unknown, _period: string, n: number) => void quota.released.push(n)),
+}));
 vi.mock("@/lib/ai/key-pool", () => ({
   hasKeys: (p: string) => p === "gemini",
   getAvailableKey: () => "gemini-pool-key",
@@ -64,6 +77,8 @@ beforeEach(() => {
   db.usage = 0;
   db.cached = [];
   db.created = [];
+  quota.reserved = [];
+  quota.released = [];
   sent = [];
   aiReply = { k1: "Hola" };
   aiTokens = 0;
@@ -296,5 +311,28 @@ describe("security: control processing is bounded and happens only after auth", 
   it("CJK terms are still matched inside unspaced text", async () => {
     await POST(req({ sourceLocale: "ja", strings: [{ key: "k1", original: "設定を開く" }], glossary: { 設定: "Settings" } }));
     expect(sent[0].system_instruction.parts[0].text).toContain('"設定" → "Settings"');
+  });
+});
+
+describe("quota: strings are reserved up front and unreturned ones refunded", () => {
+  it("a dropped string is refunded", async () => {
+    aiReply = { k1: "Hola", k2: "Adiós" };
+    await POST(req({ strings: [{ key: "k1", original: "Hello" }, { key: "k2", original: "Bye" }, { key: "k3", original: "Later" }] }));
+    expect(quota.reserved).toEqual([3]);
+    expect(quota.released).toEqual([1]);
+  });
+  it("nothing usable (502) refunds everything; cache hits reserve nothing", async () => {
+    aiReply = { k1: "" };
+    expect((await POST(req({}))).status).toBe(502);
+    expect(quota.released).toEqual([1]);
+    quota.reserved = [];
+    db.cached = [{ hash: "c:Hello:en:es", translated: "Hola" }];
+    await POST(req({}));
+    expect(quota.reserved).toEqual([]);
+  });
+  it("a provider failure refunds the reservation", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("boom", { status: 500 })));
+    expect((await POST(req({}))).status).toBe(500);
+    expect(quota.released).toEqual([1]);
   });
 });
