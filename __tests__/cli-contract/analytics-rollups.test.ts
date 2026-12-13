@@ -1,0 +1,108 @@
+// Dashboard analytics from daily rollups (real MongoDB via mongodb-memory-server):
+// the endpoint ran six aggregations over EVERY raw event on each load. Closed UTC
+// days are now rolled up once (lazily, idempotently) and only today is live.
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from "vitest";
+import mongoose from "mongoose";
+import { MongoMemoryServer } from "mongodb-memory-server";
+import { AnalyticsEvent } from "@/lib/db/models/analytics-event";
+import { AnalyticsDaily } from "@/lib/db/models/analytics-daily";
+import { projectAnalytics } from "@/lib/analytics/rollup";
+
+let mongod: MongoMemoryServer;
+beforeAll(async () => {
+  mongod = await MongoMemoryServer.create();
+  await mongoose.connect(mongod.getUri());
+  await AnalyticsDaily.syncIndexes();
+}, 180_000);
+afterAll(async () => {
+  await mongoose.disconnect();
+  await mongod?.stop();
+});
+beforeEach(async () => {
+  await AnalyticsEvent.deleteMany({});
+  await AnalyticsDaily.deleteMany({});
+});
+
+const NOW = new Date("2026-12-13T15:00:00Z");
+const daysAgo = (n: number, hour = 10) => new Date(Date.UTC(2026, 11, 13 - n, hour));
+const P = new mongoose.Types.ObjectId();
+const ev = (eventType: "widget.loaded" | "widget.language_selected", createdAt: Date, extra: Record<string, string> = {}) => ({
+  projectId: P,
+  eventType,
+  createdAt,
+  locale: "",
+  pageUrl: "",
+  country: "",
+  ...extra,
+});
+
+async function seed() {
+  await AnalyticsEvent.insertMany([
+    ev("widget.loaded", daysAgo(0), { country: "ES" }),
+    ev("widget.loaded", daysAgo(0), { country: "DE" }),
+    ev("widget.language_selected", daysAgo(0), { locale: "es", pageUrl: "https://shop.example/pricing" }),
+    ev("widget.loaded", daysAgo(1), { country: "ES" }),
+    ev("widget.language_selected", daysAgo(1), { locale: "es", pageUrl: "https://shop.example/" }),
+    ev("widget.language_selected", daysAgo(1), { locale: "de", pageUrl: "https://shop.example/" }),
+    ev("widget.loaded", daysAgo(5), { country: "FR" }),
+    ev("widget.language_selected", daysAgo(5), { locale: "fr", pageUrl: "https://shop.example/pricing" }),
+    ev("widget.language_selected", daysAgo(40), { locale: "ja", pageUrl: "https://shop.example/" }), // outside 30d
+  ]);
+}
+
+describe("analytics from daily rollups", () => {
+  it("returns the same numbers as the raw aggregation (30-day window)", async () => {
+    await seed();
+    const r = await projectAnalytics(P, 30, NOW);
+    expect(r.totalLoads).toBe(4);
+    expect(r.totalSwitches).toBe(4);
+    expect(r.switchRate).toBe(100);
+    expect(r.topLanguage).toBe("es");
+    expect(r.languageDistribution).toEqual([
+      { locale: "es", count: 2 },
+      { locale: "de", count: 1 },
+      { locale: "fr", count: 1 },
+    ]);
+    expect(r.dailyTrend).toEqual([
+      { date: "2026-12-08", count: 1 },
+      { date: "2026-12-12", count: 2 },
+      { date: "2026-12-13", count: 1 },
+    ]);
+    expect(r.topPages).toEqual([
+      { page: "https://shop.example/", count: 2 },
+      { page: "https://shop.example/pricing", count: 2 },
+    ]);
+    expect(r.countryBreakdown).toEqual([
+      { country: "ES", count: 2 },
+      { country: "DE", count: 1 },
+      { country: "FR", count: 1 },
+    ]);
+  });
+
+  it("rolls closed days up once (never today), and later reads use the rollup", async () => {
+    await seed();
+    await projectAnalytics(P, 30, NOW);
+    const days = (await AnalyticsDaily.find({ projectId: P }).lean()).map((d) => d.date).sort();
+    expect(days).toContain("2026-12-12");
+    expect(days).not.toContain("2026-12-13");
+    // A closed day's raw events are immutable; prove the rollup is what's read.
+    await AnalyticsEvent.deleteMany({ createdAt: { $lt: new Date("2026-12-13T00:00:00Z") } });
+    const again = await projectAnalytics(P, 30, NOW);
+    expect(again.totalSwitches).toBe(4);
+  });
+
+  it("concurrent first reads don't fail or double-count", async () => {
+    await seed();
+    const results = await Promise.all(Array.from({ length: 5 }, () => projectAnalytics(P, 30, NOW)));
+    for (const r of results) expect(r.totalSwitches).toBe(4);
+    const rows = await AnalyticsDaily.countDocuments({ projectId: P, date: "2026-12-12" });
+    expect(rows).toBe(1);
+  });
+
+  it("lifetime retention (0) includes old days", async () => {
+    await seed();
+    const r = await projectAnalytics(P, 0, NOW);
+    expect(r.totalSwitches).toBe(5);
+    expect(r.languageDistribution.map((l) => l.locale)).toContain("ja");
+  });
+});

@@ -4,6 +4,7 @@ export { Project, generateApiKey, hashApiKey, type IProject } from "./models/pro
 export { UsageLog, type IUsageLog } from "./models/usage-log";
 export { UsageCounter, type IUsageCounter } from "./models/usage-counter";
 export { AnalyticsEvent, type IAnalyticsEvent } from "./models/analytics-event";
+export { AnalyticsDaily, type IAnalyticsDaily } from "./models/analytics-daily";
 export { Subscription, type ISubscription } from "./models/subscription";
 export { DiscountCoupon, type IDiscountCoupon } from "./models/discount-coupon";
 export { SaleCampaign, type ISaleCampaign } from "./models/sale-campaign";
